@@ -558,6 +558,85 @@ function freshEngine(accountSize) {
 }
 
 // =================================================================
+// 19. OCO entry pair (fade both sides) with attached TP/SL
+//     sell limit 26520 (TP 26510 / SL 26530) + buy limit 26480
+//     (TP 26490 / SL 26470), linked OCO.
+// =================================================================
+function ocoPair(e) {
+  const s = e.placeBracket({ entry: { side: 'sell', type: 'limit', qty: 1, price: 26520 },
+    takeProfit: 26510, stopLoss: 26530 });
+  const b = e.placeBracket({ entry: { side: 'buy', type: 'limit', qty: 1, price: 26480 },
+    takeProfit: 26490, stopLoss: 26470 });
+  e.linkOco(s.entryId, b.entryId);
+  return { s, b };
+}
+{
+  const e = freshEngine();
+  e.processBar(bar(26500, 26505, 26495, 26500));          // establish a bar
+  const { s, b } = ocoPair(e);
+  check('19a.linked', e.getOrder(s.entryId).ocoSiblingId === b.entryId
+    && e.getOrder(b.entryId).ocoSiblingId === s.entryId);
+  check('19a.children.unarmed', !e.getOrder(s.tpId).active && !e.getOrder(b.slId).active);
+  // Price rallies into the sell limit only.
+  e.processBar(bar(26500, 26522, 26498, 26518));
+  const pos = e.getPositions()[0];
+  check('19a.short.opened', pos && pos.side === 'short' && pos.qty === 1, JSON.stringify(pos));
+  check('19a.sell.children.armed', e.getOrder(s.tpId).active && e.getOrder(s.slId).active);
+  check('19a.buy.entry.cancelled', e.getOrder(b.entryId).status === 'cancelled');
+  check('19a.buy.children.cancelled', e.getOrder(b.tpId).status === 'cancelled'
+    && e.getOrder(b.slId).status === 'cancelled');
+  check('19a.only.sell.legs.pending', e.getPendingOrders().length === 2);
+  // Price drops to 26480 (where the buy leg was) → only the short's TP 26510 fills.
+  e.processBar(bar(26515, 26516, 26480, 26485));
+  check('19a.flat.after.tp', e.getPositions().length === 0);
+  const closed = e.getPositionHistory()[0];
+  check('19a.tp.profit', approxEq(closed.realisedPnL, (26520 - 26510) * 20, 1e-6),
+    `realised=${closed.realisedPnL}`);
+  check('19a.nothing.left.pending', e.getPendingOrders().length === 0);
+}
+
+// 19b. Re-pricing a pending entry moves its unarmed TP/SL with it.
+{
+  const e = freshEngine();
+  e.processBar(bar(26500, 26505, 26495, 26500));
+  const { s } = ocoPair(e);
+  e.modifyOrder(s.entryId, { price: 26524 });
+  check('19b.tp.shifted', e.getOrder(s.tpId).price === 26514, e.getOrder(s.tpId).price);
+  check('19b.sl.shifted', e.getOrder(s.slId).stopPrice === 26534, e.getOrder(s.slId).stopPrice);
+}
+
+// 19c. Netting: an entry that only CLOSES an opposite position must not
+//      arm its TP/SL (they would later open a phantom trade).
+{
+  const e = freshEngine();
+  e.processBar(bar(26500, 26505, 26495, 26500));
+  e.placeOrder({ side: 'sell', type: 'market', qty: 1 });   // short 1
+  e.processBar(bar(26500, 26505, 26495, 26500));
+  const b = e.placeBracket({ entry: { side: 'buy', type: 'limit', qty: 1, price: 26480 },
+    takeProfit: 26490, stopLoss: 26470 });
+  e.processBar(bar(26498, 26499, 26478, 26485));            // buy limit fills
+  check('19c.flat', e.getPositions().length === 0);
+  check('19c.tp.cancelled', e.getOrder(b.tpId).status === 'cancelled');
+  check('19c.sl.cancelled', e.getOrder(b.slId).status === 'cancelled');
+  check('19c.no.pending', e.getPendingOrders().length === 0);
+}
+
+// 19d. Netting partial flip: buy 2 against short 1 → long 1, TP/SL armed at qty 1.
+{
+  const e = freshEngine();
+  e.processBar(bar(26500, 26505, 26495, 26500));
+  e.placeOrder({ side: 'sell', type: 'market', qty: 1 });
+  e.processBar(bar(26500, 26505, 26495, 26500));
+  const b = e.placeBracket({ entry: { side: 'buy', type: 'limit', qty: 2, price: 26480 },
+    takeProfit: 26490, stopLoss: 26470 });
+  e.processBar(bar(26498, 26499, 26478, 26485));
+  const pos = e.getPositions()[0];
+  check('19d.long.1', pos && pos.side === 'long' && pos.qty === 1, JSON.stringify(pos));
+  check('19d.tp.armed.qty1', e.getOrder(b.tpId).active && e.getOrder(b.tpId).qty === 1);
+  check('19d.sl.armed.qty1', e.getOrder(b.slId).active && e.getOrder(b.slId).qty === 1);
+}
+
+// =================================================================
 // Done.
 // =================================================================
 console.log(`\n=== ${pass} passed, ${fail} failed ===`);

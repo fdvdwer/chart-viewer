@@ -247,9 +247,37 @@
     function modifyOrder(id, changes) {
       const order = state.pendingOrders.find(o => o.id === id);
       if (!order) return false;
+      // Re-pricing a pending ENTRY carries its not-yet-armed TP/SL along by
+      // the same distance (TradingView: brackets attached to a working
+      // order move with it). Shift by the entry's own trigger price —
+      // stopPrice for stop / stop_limit, price for limit.
+      const keyOf = (o) => ((o.type === 'stop' || o.type === 'stop_limit') ? o.stopPrice : o.price);
+      const before = keyOf(order);
       if (changes.price      !== undefined) order.price      = changes.price;
       if (changes.stopPrice  !== undefined) order.stopPrice  = changes.stopPrice;
       if (changes.qty        !== undefined && changes.qty > 0) order.qty = changes.qty;
+      const delta = keyOf(order) - before;
+      if (!order.bracketParentId && Number.isFinite(delta) && delta !== 0) {
+        for (const c of state.pendingOrders) {
+          if (c.bracketParentId !== order.id || c.active) continue;
+          if (Number.isFinite(c.price))     c.price     += delta;
+          if (Number.isFinite(c.stopPrice)) c.stopPrice += delta;
+        }
+      }
+      return true;
+    }
+
+    /** Pair two pending top-level ENTRY orders as OCO: whichever fills
+     *  first cancels the other (and the other's attached TP/SL). The
+     *  "fade both sides" setup — sell limit above + buy limit below —
+     *  as in MultiCharts' Fade entry strategy. Returns false if either
+     *  isn't a pending, non-bracket-child order. */
+    function linkOco(idA, idB) {
+      const a = state.pendingOrders.find(o => o.id === idA);
+      const b = state.pendingOrders.find(o => o.id === idB);
+      if (!a || !b || a === b || a.bracketParentId || b.bracketParentId) return false;
+      a.ocoSiblingId = b.id;
+      b.ocoSiblingId = a.id;
       return true;
     }
 
@@ -353,7 +381,25 @@
 
     // ----- Order matching predicates -----
 
+    /** The bar range an order may legally match against. A TP/SL armed by
+     *  its entry's fill INSIDE this bar (order.armBar, same timestamp) must
+     *  not see the bar's earlier extremes — in replay `bar` is the in-progress
+     *  display bar aggregated since it opened, so its high/low include prices
+     *  from BEFORE the trade existed (a short filled at the high would
+     *  otherwise "hit" its TP at a low printed minutes earlier). Within the
+     *  arming bar only a new extreme beyond the one at arming time, or the
+     *  current price (close), counts; from the next bar on, the full range. */
+    function _matchRange(order, bar) {
+      const a = order.armBar;
+      if (!a || a.timestamp !== bar.timestamp) return bar;
+      return {
+        high: bar.high > a.high ? bar.high : bar.close,
+        low:  bar.low  < a.low  ? bar.low  : bar.close,
+      };
+    }
+
     function _stopTriggered(order, bar) {
+      bar = _matchRange(order, bar);
       // Buy stop: triggers when price RISES to stopPrice.
       // Sell stop: triggers when price FALLS to stopPrice.
       if (order.side === 'buy')  return bar.high >= order.stopPrice;
@@ -362,6 +408,7 @@
     }
 
     function _limitMatches(order, bar) {
+      bar = _matchRange(order, bar);
       // User-confirmed real-market behavior:
       //   - Buy limit at L fills as soon as bar.low ≤ L. If the latest
       //     market price is already below L (e.g. limit placed above
@@ -394,12 +441,34 @@
       // queries during _applyOrderToPosition see a consistent state.
       state.pendingOrders = state.pendingOrders.filter(o => o.id !== order.id);
 
+      // How much of this fill OPENS exposure in its own direction (single
+      // net position, like a futures account): all of it when flat or
+      // adding, only the excess over the open qty when it hits an
+      // opposite position (the rest just closes that position).
+      const prior = state.positions[0] || null;
+      const desired = order.side === 'buy' ? 'long' : 'short';
+      const openedQty = (!prior || prior.side === desired)
+        ? order.qty : Math.max(0, order.qty - prior.qty);
+
       _applyOrderToPosition(order, fillPrice, bar);
 
-      // Parent fill → arm its children. Sibling fill cancels the other (legacy
-      // 1:1 OCO). Then, for a multi-segment reduce-only bracket, clamp the
-      // surviving exit legs down to whatever qty is still open.
-      _activateBracketChildren(order.id);
+      // Parent fill → arm its children — but only for the qty it actually
+      // opened. An entry that merely closed an opposite position (e.g. the
+      // buy leg of a grid closing an earlier short) would otherwise arm a
+      // TP/SL for a position that doesn't exist, and that "TP" would later
+      // OPEN a fresh trade. A partial flip arms them at the flipped size.
+      if (openedQty <= 1e-9) _cancelUnarmedChildren(order.id);
+      else {
+        for (const c of state.pendingOrders) {
+          if (c.bracketParentId === order.id && c.status === 'pending' && c.qty > openedQty) {
+            c.qty = openedQty;
+          }
+        }
+      }
+      // Sibling fill cancels the other (legacy 1:1 OCO). Then, for a
+      // multi-segment reduce-only bracket, clamp the surviving exit legs
+      // down to whatever qty is still open.
+      _activateBracketChildren(order.id, bar);
       _cancelOcoSibling(order);
       _reconcileExitLegs(order);
     }
@@ -424,10 +493,12 @@
       }
     }
 
-    function _activateBracketChildren(parentId) {
+    function _activateBracketChildren(parentId, bar) {
       for (const o of state.pendingOrders) {
         if (o.bracketParentId === parentId && o.status === 'pending') {
           o.active = true;
+          // Range already printed in this bar before arming — see _matchRange.
+          if (bar) o.armBar = { timestamp: bar.timestamp, high: bar.high, low: bar.low };
         }
       }
     }
@@ -438,6 +509,18 @@
       if (!sib || sib.status !== 'pending') return;
       sib.status = 'cancelled';
       state.pendingOrders = state.pendingOrders.filter(o => o.id !== sib.id);
+      // An OCO-paired ENTRY may carry its own TP/SL (not yet armed) — they
+      // can never arm now, so drop them too (same cascade as cancelOrder).
+      _cancelUnarmedChildren(sib.id);
+    }
+
+    function _cancelUnarmedChildren(parentId) {
+      for (const c of state.pendingOrders) {
+        if (c.bracketParentId === parentId && c.status === 'pending' && !c.active) {
+          c.status = 'cancelled';
+        }
+      }
+      state.pendingOrders = state.pendingOrders.filter(o => o.status === 'pending');
     }
 
     function _applyOrderToPosition(order, fillPrice, bar) {
@@ -897,6 +980,7 @@
       placeBracket,
       cancelOrder,
       modifyOrder,
+      linkOco,
       processBar,
       processSubBar,
       reset,

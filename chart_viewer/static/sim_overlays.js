@@ -35,6 +35,7 @@
   //   _arrowIdBy      : Map<arrowKey, chartOverlayId>      (arrowKey = `${posId}.entry` or `.exit`)
   //   _durationIdBy   : Map<positionId, chartOverlayId>
   const _pendingIdBy  = new Map();
+  const _attachedIdBy = new Map();   // unarmed TP/SL of pending entries: child order id → overlay id
   // Per-order preview price set by sim_panel during edit-drag, so the
   // canvas dashed line tracks the dragged ticket BEFORE the user clicks
   // 確認 (which is what calls engine.modifyOrder). Cleared by panel
@@ -117,6 +118,16 @@
   // ------------------------------------------------------------------
   // Overlay templates registered with KLineChart
   // ------------------------------------------------------------------
+  /** '#rrggbb' + alpha → CSS color ('#rrggbb' itself when fully opaque);
+   *  trade triangles carry the user's picked opacity, further reduced for
+   *  inherited-branch trades. */
+  function _hexToRgba(hex, alpha) {
+    const m = /^#([0-9a-fA-F]{6})$/.exec(hex || '');
+    if (!m || !(alpha < 1)) return hex;
+    const n = parseInt(m[1], 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+
   function _registerTemplates() {
     if (_registered) return;
     if (typeof klinecharts === 'undefined' || !klinecharts.registerOverlay) return;
@@ -170,6 +181,45 @@
       },
     });
 
+    // TP / SL attached to a still-PENDING entry (TradingView-style brackets
+    // that ride with a working order, armed on fill). Faint dashed line in
+    // the TP green / SL orange of the live bracket bands, plus a small
+    // "停利 1" / "停損 1" chip at the left edge — reads as "will apply once
+    // the order above/below fills", not as a live order.
+    klinecharts.registerOverlay({
+      name: 'sim_attached_leg',
+      totalStep: 2,
+      lock: true,
+      needDefaultPointFigure: false,
+      needDefaultXAxisFigure: false,
+      needDefaultYAxisFigure: false,
+      createPointFigures: ({ coordinates, bounding, overlay }) => {
+        if (!coordinates || coordinates.length < 1 || !bounding) return [];
+        const y = coordinates[0].y;
+        const ext = (overlay && overlay.extendData) || {};
+        const rgb = ext.kind === 'sl' ? '255, 152, 0' : '8, 153, 129';
+        const figs = [{
+          type: 'line',
+          attrs: { coordinates: [{ x: 0, y }, { x: bounding.width, y }] },
+          styles: { color: `rgba(${rgb}, 0.55)`, size: 1, style: 'dashed', dashedValue: [2, 4] },
+        }];
+        if (ext.label) {
+          figs.push({
+            type: 'text',
+            attrs: { x: 6, y: y - 2, text: ext.label, align: 'left', baseline: 'bottom' },
+            styles: {
+              color: '#ffffff', size: 10,
+              family: 'system-ui,-apple-system,sans-serif',
+              backgroundColor: `rgba(${rgb}, 0.7)`,
+              borderColor: 'transparent', borderSize: 0,
+              paddingLeft: 4, paddingRight: 4, paddingTop: 1, paddingBottom: 1,
+            },
+          });
+        }
+        return figs;
+      },
+    });
+
     klinecharts.registerOverlay({
       name: 'sim_trade_arrow',
       totalStep: 2,
@@ -194,9 +244,14 @@
         // "this happened before my fork point, on a parent timeline"
         // apart from "this is a trade I made on the current branch".
         const inherited = !!ext.inherited;
-        const color = inherited
-          ? (isUp ? 'rgba(41, 98, 255, 0.45)' : 'rgba(239, 83, 80, 0.45)')
-          : (isUp ? '#2962ff' : '#ef5350');
+        // Fill color per side × event is user-adjustable (position-tool
+        // settings → SimPanel.tradeArrowColor); defaults keep the rule
+        // above — up (long entry / short exit) blue, down red.
+        const Panel = window.SimPanel;
+        const pick = (Panel && Panel.tradeArrowColor)
+          ? Panel.tradeArrowColor(side, event)
+          : { hex: isUp ? '#2962ff' : '#ef5350', opacity: 1 };
+        const color = _hexToRgba(pick.hex, pick.opacity * (inherited ? 0.45 : 1));
 
         // Arrow geometry — KLineChart canvas Y grows downward.
         // For ↑ (up arrow): tip is the smallest Y; we anchor 4 px below
@@ -715,6 +770,7 @@
     const main = _chart();
     if (main) {
       _syncPendingOrders(main, eng);
+      _syncAttachedLegs(main, eng);
       _syncTradeArrows(main, eng);
       _syncPositionDuration(main, eng);
       _syncBrackets(main, eng);
@@ -816,6 +872,40 @@
       if (chart) try { chart.removeOverlay(id); } catch (e) {}
     }
     _miniBeLineIdBy.clear();
+  }
+
+  /** Unarmed TP / SL legs attached to still-pending entries (placed with
+   *  the entry via SimController.placeEntriesWithBrackets) — one faint
+   *  sim_attached_leg line each, on the main chart. Armed legs belong to
+   *  the live bracket bands (_syncBrackets) instead. */
+  function _syncAttachedLegs(chart, eng) {
+    const t = window.I18n && window.I18n.t;
+    const word = (k, d) => { const v = t ? t(k) : null; return (v && v !== k) ? v : d; };
+    const want = new Map();
+    for (const c of eng.getPendingOrders()) {
+      if (!c.bracketParentId || c.active) continue;
+      const kind = c.type === 'limit' ? 'tp' : 'sl';
+      const price = kind === 'tp' ? c.price : c.stopPrice;
+      if (!Number.isFinite(price)) continue;
+      want.set(c.id, { price, ext: { kind, label: `${kind === 'tp' ? word('sim.legTp', 'TP') : word('sim.legSl', 'SL')} ${c.qty}` } });
+    }
+    for (const [cid, oid] of _attachedIdBy.entries()) {
+      if (!want.has(cid)) { try { chart.removeOverlay(oid); } catch (e) {} _attachedIdBy.delete(cid); }
+    }
+    const latest = _latestBar();
+    if (!latest) return;
+    for (const [cid, w] of want.entries()) {
+      const pt = [{ timestamp: latest.timestamp, value: w.price }];
+      const existing = _attachedIdBy.get(cid);
+      if (existing) {
+        try { chart.overrideOverlay({ id: existing, points: pt, extendData: w.ext }); } catch (e) {}
+      } else {
+        try {
+          const id = chart.createOverlay({ name: 'sim_attached_leg', points: pt, extendData: w.ext });
+          if (id) _attachedIdBy.set(cid, id);
+        } catch (e) {}
+      }
+    }
   }
 
   function _syncPendingOrders(chart, eng) {
@@ -1548,6 +1638,7 @@
       map.clear();
     };
     drop(_pendingIdBy);
+    drop(_attachedIdBy);
     drop(_arrowIdBy);
     drop(_durationIdBy);
     drop(_bandIdBy);

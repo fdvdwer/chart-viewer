@@ -279,6 +279,15 @@ function initPagination() {
   if (!App.chart || typeof App.chart.loadMore !== 'function') return;
   App.chart.loadMore(async (earliestTs) => {
     if (App.loadingMore || App.noMoreData) return;
+    // Replay owns the main chart's data (Replay.displayBars, mutated in
+    // place every tick — replay.js _redrawTickInPlace). KLineChart's
+    // prepend builds a NEW array (`data.concat(dataList)`, even for an
+    // empty "no more" signal), so loading here detached the chart from
+    // that array: the replay kept advancing while the main chart froze at
+    // the moment the user panned left. Leave the callback unanswered —
+    // KLineChart just stops asking until the next applyNewData (replay
+    // exit) resets its loading flag.
+    if (window.Replay && window.Replay.active) return;
     App.loadingMore = true;
     try {
       const older = await fetchOHLCV(App.currentTF, {
@@ -1890,6 +1899,34 @@ const Onboarding = {
 };
 
 // ----- Boot -----
+// Topbar dropdowns (#branch-menu / #data-menu): the trigger toggles its
+// popover; picking any row (its own click handler still runs — the rows are
+// the original id'd buttons) or clicking outside / Esc closes it.
+function _initTopbarMenus() {
+  const menus = Array.from(document.querySelectorAll('#topbar .tb-menu'));
+  const close = (m) => { m.classList.remove('open'); m.querySelector('.tb-menu-pop').hidden = true; };
+  for (const m of menus) {
+    if (m._wired) continue;
+    m._wired = true;
+    const pop = m.querySelector('.tb-menu-pop');
+    m.querySelector('.tb-menu-trigger').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = pop.hidden;
+      menus.forEach(close);
+      if (willOpen) { m.classList.add('open'); pop.hidden = false; }
+    });
+    pop.addEventListener('click', (e) => {
+      if (e.target.closest('button')) close(m);
+    });
+  }
+  document.addEventListener('click', (e) => {
+    for (const m of menus) if (!m.contains(e.target)) close(m);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') menus.forEach(close);
+  });
+}
+
 // Wire the topbar 「開啟資料夾」 + 「重新載入」 buttons. Same endpoints the
 // Onboarding card calls, but always reachable from the main chart UI — on
 // macOS the market_data/ folder lives under ~/Library and is awkward to
@@ -1951,6 +1988,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   // even before symbols load — useful when the user just installed the
   // app and needs to find the data folder).
   _initDataActionButtons();
+  _initTopbarMenus();
 
   // i18n-spec §5.3: fetch /api/config and apply uiLang BEFORE any panel
   // module's init() runs. Modules' init paths call I18n.t at construction

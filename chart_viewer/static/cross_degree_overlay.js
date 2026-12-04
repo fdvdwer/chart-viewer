@@ -150,7 +150,7 @@
 
   function hide(chart) {
     if (!chart) return;
-    try { chart.removeIndicator({ name: NAME }, 'candle_pane'); } catch (e) {}
+    try { chart.removeIndicator('candle_pane', NAME); } catch (e) {}
     _shown = false;
   }
 

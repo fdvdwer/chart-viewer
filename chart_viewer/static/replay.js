@@ -108,6 +108,13 @@ function _redrawTickInPlace(barsAdded) {
     } catch (e) { /* ignore */ }
   }
   if (!ok) return false;
+  // The in-place path only redraws: it relies on the chart still holding
+  // Replay.displayBars itself. If anything swapped the chart's data array
+  // (e.g. a lazy-load prepend, which concat()s a new one), every tick would
+  // mutate an array the chart no longer shows — main chart frozen while the
+  // replay and the multi-TF panes keep going. Report "not handled" so the
+  // caller's applyNewData(Replay.displayBars) re-binds it.
+  if (chart.getDataList && chart.getDataList() !== Replay.displayBars) return false;
   try {
     // Match addData(...)'s tail. `a` (added count) is 1 when we pushed
     // a placeholder this tick, 0 for in-place same-bar mutation. The
@@ -1681,14 +1688,29 @@ function _ensurePickOverlays() {
   const area = document.getElementById('chart-area');
   if (!area) return null;
   if (!_pickDim) {
+    // Hosted in #chart (the main chart's own box), not #chart-area: with
+    // multi-TF panes open #chart-area also holds the layout bar and the
+    // panes, so an area-relative dim sat in the wrong place and was simply
+    // hidden in multi-pane mode — picking a bar showed no highlight at all
+    // ("選擇K線 doesn't come up"). #chart-relative works in both modes.
     _pickDim = document.createElement('div');
     _pickDim.className = 'pick-dim';
-    area.appendChild(_pickDim);
+    (document.getElementById('chart') || area).appendChild(_pickDim);
   }
   // If the mini chart is open, mirror the dim onto it. Mini-side dim
   // has its own per-chart pixel computation in `_updatePickOverlay`
   // (mini's yAxis width / offsetRight may differ from main's, so we
   // can't just reuse the main snappedX directly).
+  for (const pane of _pickPanes()) {
+    if (_pickPaneDims.has(pane.id)) continue;
+    const body = document.getElementById(pane.containerId);
+    if (!body) continue;
+    const dim = document.createElement('div');
+    dim.className = 'pick-dim pick-dim-pane';
+    dim.style.display = 'none';
+    body.appendChild(dim);
+    _pickPaneDims.set(pane.id, dim);
+  }
   const miniBody = document.getElementById('mini-chart');
   const miniPanel = document.getElementById('mini-chart-panel');
   if (miniBody && miniPanel && !miniPanel.hidden && !_pickDimMini) {
@@ -1699,9 +1721,81 @@ function _ensurePickOverlays() {
   return area;
 }
 
+
+// ---- 選擇K線 across multi-TF panes ----
+// While picking, every open pane shows the same pick line + dim as the main
+// chart, all on the SAME moment, and a pane can be clicked to pick too. The
+// cursor itself is always a main-chart bar: a pane pick sets it to the main
+// bar containing the clicked pane bar's open time (a 15m bar at 10:15 →
+// replay from 10:15).
+const _pickPaneDims = new Map();   // paneId → dim element (inside the pane's chart box)
+let _pickPaneClicks = [];          // [element, handler] capture listeners to undo
+function _pickPanes() {
+  const PM = window.PaneManager;
+  return (PM && PM.active && Array.isArray(PM.panes)) ? PM.panes.filter((p) => p.chart && p.containerId) : [];
+}
+/** Largest index whose bar opens at or before ts (-1 if none). */
+function _pickFloorIdx(bars, ts) {
+  let lo = 0, hi = bars.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (bars[mid].timestamp <= ts) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return ans;
+}
+/** Open time of the bar under x on `chart` (null if none). */
+function _pickTsAtX(chart, x) {
+  try {
+    const out = chart.convertFromPixel({ x, y: 0 }, { paneId: 'candle_pane' });
+    const pt = Array.isArray(out) ? out[0] : out;
+    const d = chart.getDataList();
+    if (!pt || !Number.isFinite(pt.dataIndex) || !d.length) return null;
+    const i = Math.max(0, Math.min(d.length - 1, pt.dataIndex));
+    return d[i].timestamp;
+  } catch (e) { return null; }
+}
+/** x of the bar (on `chart`) that contains ts; null if before its data. */
+function _pickXForTs(chart, ts) {
+  try {
+    const d = chart.getDataList();
+    const i = _pickFloorIdx(d, ts);
+    if (i < 0) return null;
+    const out = chart.convertToPixel({ dataIndex: i, value: 0 }, { paneId: 'candle_pane' });
+    const px = Array.isArray(out) ? out[0] : out;
+    return px && Number.isFinite(px.x) ? px.x : null;
+  } catch (e) { return null; }
+}
+function _placePickDim(dim, x, width) {
+  if (!dim) return;
+  if (x == null || x < 0 || x > width) { dim.style.display = 'none'; return; }
+  dim.style.display = 'block';
+  dim.style.left = (x + 2) + 'px';
+  dim.style.width = Math.max(0, width - x - 2) + 'px';
+}
+/** Put every pane's pick line on the bar containing `ts` (never past a
+ *  pane's last bar — in replay that is the cursor already). */
+function _syncPanePickDims(ts) {
+  for (const pane of _pickPanes()) {
+    const dim = _pickPaneDims.get(pane.id);
+    const body = document.getElementById(pane.containerId);
+    if (!dim || !body) continue;
+    let x = Number.isFinite(ts) ? _pickXForTs(pane.chart, ts) : null;
+    const d = pane.chart.getDataList();
+    if (x != null && d.length) {
+      const lastX = _pickXForTs(pane.chart, d[d.length - 1].timestamp);
+      if (lastX != null && x > lastX) x = lastX;
+    }
+    _placePickDim(dim, x, body.getBoundingClientRect().width);
+  }
+}
+
 function _removePickOverlays() {
   if (_pickDim) { _pickDim.remove(); _pickDim = null; }
   if (_pickDimMini) { _pickDimMini.remove(); _pickDimMini = null; }
+  for (const el of _pickPaneDims.values()) el.remove();
+  _pickPaneDims.clear();
+  for (const [el, fn] of _pickPaneClicks) el.removeEventListener('click', fn, true);
+  _pickPaneClicks = [];
   if (_pickMouseMoveHandler) {
     document.removeEventListener('mousemove', _pickMouseMoveHandler);
     _pickMouseMoveHandler = null;
@@ -1777,9 +1871,9 @@ function _pickMaxX() {
 
 function _updatePickOverlay(snappedX) {
   if (!_pickDim) return;
-  const area = document.getElementById('chart-area');
-  if (!area) return;
-  const rect = area.getBoundingClientRect();
+  const host = _pickDim.parentElement;
+  if (!host) return;
+  const rect = host.getBoundingClientRect();
   // Clamp to [0, maxX] so user can't pick past the current replay cursor.
   const maxX = _pickMaxX();
   if (snappedX == null) snappedX = 0;
@@ -1794,6 +1888,7 @@ function _updatePickOverlay(snappedX) {
   _pickDim.style.width = Math.max(0, rect.width - snappedX - 2) + 'px';
 
   _updateMiniPickDim(snappedX);
+  if (_pickPaneDims.size && Replay.chart) _syncPanePickDims(_pickTsAtX(Replay.chart, snappedX));
 }
 
 /** Mirror the pick-dim onto the mini chart. Main + mini are
@@ -1862,8 +1957,8 @@ function enterPickMode() {
     try {
       Replay.chart.subscribeAction('onCrosshairChange', (data) => {
         if (!Replay.picking) return;
-        // data.x is relative to the chart canvas. We need it relative to
-        // #chart-area (same origin — chart fills chart-area).
+        // data.x is relative to the main chart — the same box the dim
+        // lives in (#chart), so it maps 1:1 in single and multi-pane mode.
         if (data && Number.isFinite(data.x)) _updatePickOverlay(data.x);
       });
       _crosshairSubscribed = true;
@@ -1875,7 +1970,24 @@ function enterPickMode() {
   // (crosshair hidden), the pick line still snaps to bar centers like TV.
   _pickMouseMoveHandler = (e) => {
     if (!Replay.picking) return;
-    const rect = area.getBoundingClientRect();
+    // Over a multi-TF pane → pick by that pane's bar: move the main line to
+    // the main bar containing it (the cursor is a main-chart bar).
+    for (const pane of _pickPanes()) {
+      const body = document.getElementById(pane.containerId);
+      const pr = body && body.getBoundingClientRect();
+      if (!pr || e.clientX < pr.left || e.clientX > pr.right || e.clientY < pr.top || e.clientY > pr.bottom) continue;
+      const ts = _pickTsAtX(pane.chart, e.clientX - pr.left);
+      if (ts == null) return;
+      const mx = Replay.chart ? _pickXForTs(Replay.chart, ts) : null;
+      _updatePickOverlay(mx != null ? mx : -1);
+      // That moment may be off the main chart's screen (a coarser pane
+      // spans more time) — the main line hides and skips the pane sync, so
+      // place the pane lines from the hovered time directly.
+      if (!_pickDim || _pickDim.style.display === 'none') _syncPanePickDims(ts);
+      return;
+    }
+    // x relative to the main chart (= the dim's host), not #chart-area.
+    const rect = (document.getElementById('chart') || area).getBoundingClientRect();
     const x = e.clientX - rect.left;
     let snapX = x;
     try {
@@ -1906,6 +2018,24 @@ function enterPickMode() {
     _cancelPick();
   };
   area.addEventListener('contextmenu', _pickContextHandler, true);
+
+  // Clicking a pane picks too (capture, so the pane's own drawing / chart
+  // handlers don't see it).
+  for (const pane of _pickPanes()) {
+    const body = document.getElementById(pane.containerId);
+    if (!body) continue;
+    const onClick = (e) => {
+      if (!Replay.picking) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const ts = _pickTsAtX(pane.chart, e.clientX - body.getBoundingClientRect().left);
+      if (ts == null) return;
+      const idx = _pickFloorIdx(Replay.displayBars, ts);
+      _commitPick(Math.max(1, idx));
+    };
+    body.addEventListener('click', onClick, true);
+    _pickPaneClicks.push([body, onClick]);
+  }
 }
 
 function chartClick(e) {

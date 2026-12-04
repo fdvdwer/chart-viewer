@@ -607,7 +607,7 @@
 
   function remove(chart, paneId) {
     try {
-      chart.removeIndicator({ name: KLC_NAME }, paneId || 'candle_pane');
+      chart.removeIndicator(paneId || 'candle_pane', KLC_NAME);
     } catch (e) { /* ignore */ }
     _eventsByPaneKey.delete(_paneKey(paneId));
   }

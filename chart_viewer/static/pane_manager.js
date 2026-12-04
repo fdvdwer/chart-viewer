@@ -100,12 +100,68 @@
   }
   const SAVED_TFS = _loadSavedTfs(); // shared across every pane
 
+  // Pane history paging: one page = the initial load size; a pane stops
+  // paging older history past PANE_MAX_BARS, and one sync request pages
+  // at most PANE_MAX_PAGES times (a 15m main chart centered days back
+  // would otherwise make a 1m pane page without end).
+  const PANE_PAGE = 1500;
+  const PANE_MAX_BARS = 60000;
+  const PANE_MAX_PAGES = 40;
+
+  // Per-pane indicator visibility / params. A pane follows the main chart's
+  // settings for an indicator until the user changes that indicator ON the
+  // pane (eye / gear in the pane's own legend); from then on it keeps its
+  // own. Saved per TIMEFRAME + indicator instance ("5|break_marker_1"), so a
+  // structure indicator tuned on a 5m pane is reused by any 5m pane — its
+  // parameters are usually timeframe-specific anyway. Add / remove stay
+  // global (the topbar library adds to every chart; trash removes from all).
+  const PANE_IND_KEY = 'chart_viewer_pane_ind_overrides_v1';
+  let _paneIndOverrides = (() => {
+    try { return JSON.parse(localStorage.getItem(PANE_IND_KEY) || '{}') || {}; } catch (e) { return {}; }
+  })();
+  function _savePaneIndOverrides() {
+    try { localStorage.setItem(PANE_IND_KEY, JSON.stringify(_paneIndOverrides)); } catch (e) {}
+  }
+
+  // Time-synced scrolling toggle (layout bar: 同步時間), remembered.
+  const SYNC_TIME_STORAGE_KEY = 'chart_viewer_pane_sync_time_v1';
+  function _loadSyncTime() {
+    try { return localStorage.getItem(SYNC_TIME_STORAGE_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  /** Fractional data index -> timestamp on `bars` (ascending, one TF):
+   *  interpolates inside a bar, extrapolates by the edge bar spacing past
+   *  either end (the empty area right of the last bar, or left of the
+   *  first). null when there are no bars. */
+  function _tsAtIndex(bars, idx) {
+    const n = bars.length;
+    if (!n || !Number.isFinite(idx)) return null;
+    if (n === 1) return bars[0].timestamp;
+    if (idx <= 0) return bars[0].timestamp + idx * (bars[1].timestamp - bars[0].timestamp);
+    if (idx >= n - 1) return bars[n - 1].timestamp + (idx - (n - 1)) * (bars[n - 1].timestamp - bars[n - 2].timestamp);
+    const i = Math.floor(idx), f = idx - i;
+    return bars[i].timestamp + f * (bars[i + 1].timestamp - bars[i].timestamp);
+  }
+  /** Inverse of _tsAtIndex: timestamp -> fractional data index on `bars`. */
+  function _indexAtTs(bars, ts) {
+    const n = bars.length;
+    if (!n || !Number.isFinite(ts)) return null;
+    if (n === 1) return 0;
+    if (ts <= bars[0].timestamp) return (ts - bars[0].timestamp) / (bars[1].timestamp - bars[0].timestamp);
+    if (ts >= bars[n - 1].timestamp) return (n - 1) + (ts - bars[n - 1].timestamp) / (bars[n - 1].timestamp - bars[n - 2].timestamp);
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (bars[mid].timestamp <= ts) lo = mid; else hi = mid; }
+    return lo + (ts - bars[lo].timestamp) / (bars[hi].timestamp - bars[lo].timestamp);
+  }
+
   const PaneManager = {
     active: false,
     layout: DEFAULT_LAYOUT,
     panes: [],       // extra panes only; [{id, tf, chart, container}]
     _nextId: 1,
     _hoveredPaneId: null, // null = main chart (#chart) is under the cursor
+    syncTime: _loadSyncTime(),
+    _syncingTime: false,
 
     getHoveredPaneId() { return this._hoveredPaneId; },
 
@@ -126,9 +182,14 @@
       if (toggleBtn) toggleBtn.addEventListener('click', () => this.toggle());
       if (exitBtn) exitBtn.addEventListener('click', () => this.setActive(false));
       if (addBtn) addBtn.addEventListener('click', () => this.addPane());
-      document.querySelectorAll('.pane-layout-opt').forEach((btn) => {
+      document.querySelectorAll('.pane-layout-opt[data-layout]').forEach((btn) => {
         btn.addEventListener('click', () => this.setLayout(btn.getAttribute('data-layout')));
       });
+      const syncBtn = document.getElementById('pane-sync-btn');
+      if (syncBtn) {
+        syncBtn.classList.toggle('active', this.syncTime);
+        syncBtn.addEventListener('click', () => this.setSyncTime(!this.syncTime));
+      }
       this._updateLayoutButtons();
       // Every pane is a real KLineChart canvas — like the main chart
       // (app.js's own window resize listener) each needs an explicit
@@ -141,6 +202,210 @@
       // resets the target back to the main chart.
       const mainChartEl = document.getElementById('chart');
       if (mainChartEl) mainChartEl.addEventListener('mouseenter', () => { this._hoveredPaneId = null; });
+      // Indicators added / removed / re-configured on the main chart follow
+      // onto every open pane live (not just a snapshot at pane creation).
+      if (window.IndicatorManager && window.IndicatorManager.onChange) {
+        window.IndicatorManager.onChange(() => this._syncAllPaneIndicators());
+      }
+    },
+
+    // ---------- Time-synced scrolling ----------
+    // With 同步時間 on, panning or zooming ANY chart (main or a pane)
+    // moves every other open chart so the same moment sits at its RIGHT
+    // EDGE. Right edge, not center: the charts are about the same width
+    // but a coarser TF spans more time, so with centers aligned a 5m pane
+    // reached far past the main chart's last visible bar ("shows the
+    // future"). Edge-aligned, a coarser chart only reaches further BACK.
+    // Aligned by TIME, not by bar count or pixels —
+    // the charts run different timeframes, so "10 bars" means a
+    // different span on each. KLineChart fires onScroll / onZoom
+    // synchronously, so one _syncingTime guard stops the follow-up
+    // scrolls from echoing back (same pattern as mini_chart.js).
+
+    setSyncTime(on) {
+      this.syncTime = !!on;
+      try { localStorage.setItem(SYNC_TIME_STORAGE_KEY, this.syncTime ? '1' : '0'); } catch (e) {}
+      const btn = document.getElementById('pane-sync-btn');
+      if (btn) btn.classList.toggle('active', this.syncTime);
+      // Turning it on lines everything up with the main chart right away.
+      if (this.syncTime && window.App && window.App.chart) this._syncTimeFrom(window.App.chart);
+    },
+
+    /** Subscribe a chart (main or pane) to the time-sync — once per instance. */
+    _wireTimeSync(chart) {
+      if (!chart || chart._paneTimeSyncWired || !chart.subscribeAction) return;
+      chart._paneTimeSyncWired = true;
+      const follow = () => {
+        if (!this.syncTime || !this.active || this._syncingTime) return;
+        this._syncTimeFrom(chart);
+      };
+      chart.subscribeAction('onScroll', follow);
+      chart.subscribeAction('onZoom', follow);
+    },
+
+    /** Timestamp at the RIGHT EDGE of `chart`'s plot area. A bar is taken
+     *  to cover its whole period (a 5m bar 12:10 spans 12:10–12:15 across
+     *  its pixel width), so charts of different TF line up on real time,
+     *  not on bar-start times half a bar apart.
+     *  Widths here (and in _scrollChartToTs / the resize anchor) are the
+     *  plot area ONLY — getSize(paneId, 'main'). The bare getSize(paneId)
+     *  includes the ~60px price axis, which put the "center" ~30px right of
+     *  the plot's middle: a bias of 30px / barSpace bars, i.e. a different
+     *  amount of TIME per timeframe, so the charts were aligned on
+     *  different moments (worse the coarser the TF). */
+    _edgeTs(chart) {
+      try {
+        const size = chart.getSize('candle_pane', 'main');
+        const bars = chart.getDataList();
+        if (!size || !(size.width > 0) || !bars.length) return null;
+        const cx = size.width;
+        const p = chart.convertFromPixel({ x: cx, y: 0 }, { paneId: 'candle_pane' });
+        const idx = p && (Array.isArray(p) ? p[0] : p).dataIndex;
+        if (!Number.isFinite(idx)) return null;
+        // convertFromPixel snaps to a whole bar — recover the sub-bar
+        // offset so a slow drag moves the other charts smoothly.
+        const barW = this._barWidth(chart);
+        const px = chart.convertToPixel({ dataIndex: idx, value: 0 }, { paneId: 'candle_pane' });
+        const frac = (barW > 0 && px && Number.isFinite(px.x)) ? (cx - px.x) / barW : 0;
+        // +0.5: bar i's left edge is its open time, its right edge the
+        // next bar's open (see the doc comment).
+        return _tsAtIndex(bars, idx + frac + 0.5);
+      } catch (e) { return null; }
+    },
+
+    _barWidth(chart) {
+      const bs = chart.getBarSpace && chart.getBarSpace();
+      return typeof bs === 'number' ? bs : (bs && bs.bar) || 0;
+    },
+
+    /** Scroll every OTHER open chart so `src`'s right-edge moment sits at its right edge. */
+    _syncTimeFrom(src) {
+      const ts = this._edgeTs(src);
+      if (!Number.isFinite(ts)) return;
+      const main = window.App && window.App.chart;
+      this._syncingTime = true;
+      try {
+        if (main && main !== src) this._scrollChartToTs(main, ts);
+        for (const pane of this.panes) {
+          const dst = pane.chart;
+          if (!dst || dst === src) continue;
+          this._scrollChartToTs(dst, ts);
+          // The moment is older than this pane's first bar — page older
+          // history in (async; re-syncs when it lands).
+          const bars = dst.getDataList();
+          if (bars.length && ts < bars[0].timestamp && !pane._noMoreOlder) this._ensurePaneCovers(pane, ts);
+        }
+      } finally {
+        this._syncingTime = false;
+      }
+    },
+
+    _scrollChartToTs(chart, ts) {
+      try {
+        const size = chart.getSize('candle_pane', 'main');
+        const bars = chart.getDataList();
+        if (!size || !(size.width > 0) || !bars.length) return;
+        const t = _indexAtTs(bars, ts);
+        if (!Number.isFinite(t)) return;
+        const idx = t - 0.5;                  // time position → bar-centre index (see _edgeTs)
+        const i = Math.floor(idx);
+        const px = chart.convertToPixel({ dataIndex: i, value: 0 }, { paneId: 'candle_pane' });
+        if (!px || !Number.isFinite(px.x)) return;
+        const x = px.x + (idx - i) * this._barWidth(chart);
+        const delta = size.width - x;         // +delta shifts bars right
+        if (Math.abs(delta) >= 0.5) chart.scrollByDistance(delta, 0);
+      } catch (e) { /* ignore */ }
+    },
+
+    // ---------- Older history for a pane ----------
+    // A pane only fetches its latest PANE_PAGE bars when created (1500 ×
+    // 1 min ≈ the last day), and unlike the main chart it had no lazy
+    // load — so a time-synced scroll (or a manual pan) to a moment before
+    // its first bar showed an empty pane. _loadOlderPaneBars prepends one
+    // older page; _ensurePaneCovers keeps paging (bounded) until the
+    // pane reaches a target time.
+
+    /** Fetch one page of bars older than the pane's first bar and prepend
+     *  it. Replay-aware: in replay the pane's data is its own window
+     *  (_replayBaseBars / _replayDisplayBars) re-applied on every update,
+     *  so the page is spliced into those arrays — everything prepended is
+     *  older than the window, so nothing past the cursor can leak. Returns
+     *  (a promise of) true if bars were added.
+     *
+     *  A page already in flight (e.g. KLineChart's loadMore fired by a
+     *  drag) is JOINED, not reported as "nothing added": _ensurePaneCovers
+     *  treated that instant false as "no progress", re-synced, and asked
+     *  again — an endless microtask ping-pong that never yielded to the
+     *  event loop, so the in-flight fetch could never resolve and the page
+     *  froze (millions of scrollByDistance calls). */
+    _loadOlderPaneBars(pane) {
+      if (!pane || !pane.chart || pane._noMoreOlder) return Promise.resolve(false);
+      if (pane._olderPromise) return pane._olderPromise;
+      pane._olderPromise = this._fetchOlderPage(pane)
+        .finally(() => { pane._olderPromise = null; });
+      return pane._olderPromise;
+    },
+
+    async _fetchOlderPage(pane) {
+      const R = window.Replay;
+      const inReplay = !!(R && R.active && pane._replayBaseBars);
+      const cur = inReplay ? pane._replayBaseBars : pane.chart.getDataList();
+      if (!cur || !cur.length) return false;
+      if (cur.length >= PANE_MAX_BARS) { pane._noMoreOlder = true; return false; }
+      const firstTs = cur[0].timestamp;
+      const tf = pane.tf;
+      try {
+        const page = await window.App.fetchOHLCV(tf, { before: firstTs, limit: PANE_PAGE });
+        if (!this.panes.includes(pane) || pane.tf !== tf || !pane.chart) return false;
+        const older = (page || []).filter((b) => b.timestamp < firstTs);
+        if (!older.length) {
+          pane._noMoreOlder = true;
+          if (!inReplay) { try { pane.chart.applyMoreData([], false); } catch (e) {} }
+          return false;
+        }
+        if (inReplay) {
+          pane._replayBaseBars = older.concat(pane._replayBaseBars);
+          if (pane._replayDisplayBars) pane._replayDisplayBars = older.concat(pane._replayDisplayBars);
+          try { pane.chart.applyNewData(pane._replayDisplayBars || [], false); } catch (e) {}
+        } else {
+          // Prepend (Forward) keeps the user's visible range in place.
+          try { pane.chart.applyMoreData(older, older.length >= PANE_PAGE); } catch (e) {}
+        }
+        return true;
+      } catch (e) {
+        console.warn('[pane_manager] older-bars fetch failed', tf, e);
+        return false;
+      }
+    },
+
+    /** Page older bars into `pane` until it covers `ts` (bounded by
+     *  PANE_MAX_PAGES / PANE_MAX_BARS), then re-run the time sync from the
+     *  main chart so the pane lands on the moment it was asked for. Only
+     *  re-syncs when at least one page actually landed — a no-progress
+     *  pass must never loop back into another sync → cover request. */
+    async _ensurePaneCovers(pane, ts) {
+      if (!pane || pane._coverJob) return;
+      pane._coverJob = true;
+      let added = 0;
+      try {
+        for (let i = 0; i < PANE_MAX_PAGES; i++) {
+          const R = window.Replay;
+          const bars = (R && R.active && pane._replayBaseBars) ? pane._replayBaseBars : (pane.chart ? pane.chart.getDataList() : []);
+          if (!bars.length || bars[0].timestamp <= ts) break;
+          if (!(await this._loadOlderPaneBars(pane))) break;
+          added++;
+        }
+      } finally {
+        pane._coverJob = false;
+      }
+      if (added && this.syncTime && this.active && window.App && window.App.chart) this._syncTimeFrom(window.App.chart);
+    },
+
+    /** A pane panned to its left edge by hand asks for older history
+     *  (KLineChart's loadMore), like the main chart's own lazy load. */
+    _wirePaneLoadMore(pane) {
+      if (!pane.chart || !pane.chart.loadMore) return;
+      pane.chart.loadMore(() => { this._loadOlderPaneBars(pane); });
     },
 
     /** Nudge every live chart instance (main + extra panes) to
@@ -150,13 +415,54 @@
      *  same trap the mini-chart panel already works around. */
     _resizeAll() {
       requestAnimationFrame(() => {
-        if (window.App && window.App.chart) { try { window.App.chart.resize(); } catch (e) {} }
+        if (window.App && window.App.chart) {
+          const main = window.App.chart;
+          const anchor = this._captureMainAnchor(main);
+          try { main.resize(); } catch (e) {}
+          this._restoreMainAnchor(main, anchor);
+        }
         for (const p of this.panes) {
           if (p.chart) { try { p.chart.resize(); } catch (e) {} }
         }
         this._layoutResizeHandles();
         this._updateSimTicketOffset();
       });
+    },
+
+    /** KLineChart keeps the RIGHT edge fixed when a chart is resized. In
+     *  replay the right side of the main chart is the empty placeholder
+     *  zone, so narrowing #chart for multi-pane mode (or a layout switch /
+     *  divider drag) pushed the newest real bars off the LEFT edge and the
+     *  user had to drag them back. Anchor on the newest real bar instead:
+     *  _captureMainAnchor records where it sits as a fraction of the width
+     *  (before chart.resize(), so it's still in the OLD pixel space) and
+     *  _restoreMainAnchor scrolls it back to the same fraction of the new
+     *  width. Only when that bar was on screen — a user who scrolled away
+     *  into history keeps KLineChart's own behaviour. */
+    _captureMainAnchor(chart) {
+      try {
+        const data = chart.getDataList ? chart.getDataList() : [];
+        let bar = null;
+        for (let i = data.length - 1; i >= 0; i--) {
+          if (data[i] && !data[i]._placeholder) { bar = data[i]; break; }
+        }
+        const size = chart.getSize && chart.getSize('candle_pane', 'main');
+        if (!bar || !size || !(size.width > 0)) return null;
+        const px = chart.convertToPixel({ timestamp: bar.timestamp, value: bar.close }, { paneId: 'candle_pane' });
+        if (!px || !Number.isFinite(px.x) || px.x < 0 || px.x > size.width) return null;
+        return { timestamp: bar.timestamp, value: bar.close, frac: px.x / size.width };
+      } catch (e) { return null; }
+    },
+    _restoreMainAnchor(chart, anchor) {
+      if (!anchor) return;
+      try {
+        const size = chart.getSize && chart.getSize('candle_pane', 'main');
+        if (!size || !(size.width > 0)) return;
+        const px = chart.convertToPixel({ timestamp: anchor.timestamp, value: anchor.value }, { paneId: 'candle_pane' });
+        if (!px || !Number.isFinite(px.x)) return;
+        const delta = anchor.frac * size.width - px.x;   // +delta shifts bars right
+        if (Math.abs(delta) >= 1) chart.scrollByDistance(delta, 0);
+      } catch (e) { /* ignore */ }
     },
 
     /** The order-entry ticket UI (sim_panel.js's TP/SL drag-out
@@ -279,6 +585,7 @@
       const p = this.panes.find((x) => x.id === id);
       if (!p || p.tf === tf) return;
       p.tf = tf;
+      this._mirrorIndicators(p);   // per-TF indicator settings (see PANE_IND_KEY)
       this._loadPaneData(p);
       this._renderCells(); // refresh the TF button active state
       this._autoAlignReplaySubTf();
@@ -632,46 +939,164 @@
       if (!bodyEl || !window.App || !window.App.initChart) return;
       const chart = window.App.initChart(pane.containerId);
       pane.chart = chart;
+      this._wireTimeSync(chart);
+      this._wirePaneLoadMore(pane);
+      if (window.App.chart) this._wireTimeSync(window.App.chart);
+      pane._drawMirror = null;   // a fresh chart instance has none of the old copies
+      pane.indicators = [];      // …and none of the old indicator instances either
+      pane._drawMirrorSig = null;
+      // Drawing tools work on this pane too (drawing.js promotes a shape
+      // finished here to the main chart and mirrors it back to every pane).
+      const D = window.Drawing;
+      if (D && D.attachDrawContainer) D.attachDrawContainer(bodyEl);
+      else if (D) (D._pendingDrawContainers || (D._pendingDrawContainers = [])).push(bodyEl);
       this._mirrorIndicators(pane);
       this._loadPaneData(pane);
     },
 
-    /** One-time snapshot of the main chart's CURRENT structure-indicator
-     *  set (break_marker / supply_demand_zones / bos_choch / span_structure
-     *  / swing_pivot / n_wave — whatever's active via the topbar's
-     *  Indicators library) onto a freshly created pane. Not live-synced:
-     *  adding/removing/reconfiguring indicators on the main chart later
-     *  doesn't retroactively touch already-open panes — toggling
-     *  multi-pane mode off/on re-snapshots on the next open.
+    /** Keep a pane's indicators in step with the main chart's active set
+     *  (break_marker / supply_demand_zones / bos_choch / span_structure /
+     *  swing_pivot / n_wave — whatever the topbar's Indicators library has
+     *  on). Diff-based, keyed by the main instance id: adds what's new,
+     *  removes what's gone, re-applies params / visibility that changed.
+     *  Add / remove always follow the main chart; visibility / params
+     *  follow it only until this pane has its own (PANE_IND_KEY).
+     *  Runs at pane creation and on every IndicatorManager change
+     *  (_syncAllPaneIndicators), so adding or editing an indicator on the
+     *  main chart shows up on every open pane right away. Each pane
+     *  computes on its OWN bars, i.e. the structure of its own timeframe.
      *
      *  `__pane_instance: true` tells the indicator's calc() (bos_choch.js,
      *  supply_demand_zones.js, span_structure.js, break_marker.js) to skip
      *  writing into its module-level "results by paneId" cache — every
      *  chart instance defaults to the same KLineChart paneId, so a pane's
      *  own recalc would otherwise clobber the main chart's cached result
-     *  out from under event_log.js's getEventsForChart/getZonesForChart. */
+     *  out from under event_log.js's getEventsForChart/getZonesForChart.
+     *  It rides on every applyParams too (params replace extendData), so a
+     *  hide / settings change on the pane keeps the flag. */
     _mirrorIndicators(pane) {
       if (!pane.chart || !window.IndicatorManager) return;
       const registry = window.IndicatorManager.getRegistry();
       const active = window.IndicatorManager.getActive();
-      pane.indicators = [];
+      const have = new Map((pane.indicators || []).filter((x) => x && x.id).map((x) => [x.id, x]));
+      const next = [];
       for (const inst of active) {
         const entry = registry[inst.type];
         if (!entry || !entry.add) continue;
+        // This pane's own setting for the indicator, else the main chart's.
+        const own = _paneIndOverrides[`${pane.tf}|${inst.id}`];
+        const wantParams = (own && own.params) ? own.params : inst.params;
+        const wantVisible = own && typeof own.visible === 'boolean' ? own.visible : inst.visible !== false;
+        const params = { ...wantParams, __pane_instance: true };
+        const sig = JSON.stringify([wantParams, wantVisible]);
+        const cur = have.get(inst.id);
+        have.delete(inst.id);
+        const rec = { id: inst.id, type: inst.type, params: { ...wantParams }, visible: wantVisible, custom: !!own, sig };
         try {
-          const klineId = entry.add(pane.chart, { ...inst.params, __pane_instance: true }, inst.id);
-          pane.indicators.push({ type: inst.type, klineId });
-          if (inst.visible === false && entry.applyParams) {
-            entry.applyParams(pane.chart, klineId, inst.params, false);
+          if (!cur) {
+            rec.klineId = entry.add(pane.chart, params, inst.id);
+            if (!wantVisible && entry.applyParams) entry.applyParams(pane.chart, rec.klineId, params, false);
+          } else {
+            rec.klineId = cur.klineId;
+            if (cur.sig !== sig && entry.applyParams) entry.applyParams(pane.chart, cur.klineId, params, wantVisible);
           }
+          next.push(rec);
         } catch (e) {
           console.warn('[pane_manager] failed to mirror indicator', inst.type, e);
+          if (cur) next.push(cur);
         }
       }
+      // Removed on the main chart → remove from this pane too, and forget
+      // its per-pane settings (an instance id like swing_pivot_1 is reused
+      // by the next indicator of that type, which must start fresh).
+      for (const gone of have.values()) {
+        const entry = registry[gone.type];
+        try { if (entry && entry.remove) entry.remove(pane.chart, gone.klineId); } catch (e) {}
+        for (const k of Object.keys(_paneIndOverrides)) {
+          if (k.endsWith(`|${gone.id}`)) delete _paneIndOverrides[k];
+        }
+        _savePaneIndOverrides();
+      }
+      pane.indicators = next;
+      this._renderPaneLegend(pane);
+    },
+
+    /** The pane's own indicator legend (name + eye / gear / trash), built
+     *  from the main legend's row so it looks and behaves the same — except
+     *  eye / gear act on THIS pane only; trash removes everywhere. */
+    _renderPaneLegend(pane) {
+      const body = pane.containerId && document.getElementById(pane.containerId);
+      const IM = window.IndicatorManager;
+      if (!body || !IM || !IM.buildLegendRow) return;
+      let el = body.querySelector(':scope > .pane-ind-legend');
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'indicator-legend pane-ind-legend';
+        body.appendChild(el);
+      }
+      el.innerHTML = '';
+      const list = pane.indicators || [];
+      el.classList.toggle('empty', !list.length);
+      const t = window.I18n && window.I18n.t;
+      const customTip = (t && t('panes.indCustomTooltip')) || '此圖使用自己的設定';
+      for (const x of list) {
+        const row = IM.buildLegendRow({ id: x.id, type: x.type, params: x.params, visible: x.visible }, {
+          toggle:   () => this._setPaneIndicator(pane, x.id, { visible: !x.visible }),
+          settings: () => this._openPaneIndicatorSettings(pane, x.id),
+          remove:   () => IM.removeIndicator(x.id),
+        });
+        if (x.custom) {
+          row.classList.add('pane-ind-custom');
+          row.title = customTip;
+        }
+        el.appendChild(row);
+      }
+    },
+
+    /** Change one indicator on ONE pane (visibility and/or params) and
+     *  remember it for this pane's timeframe. */
+    _setPaneIndicator(pane, id, patch) {
+      const x = (pane.indicators || []).find((r) => r.id === id);
+      if (!x) return;
+      _paneIndOverrides[`${pane.tf}|${id}`] = {
+        params: patch.params ? { ...patch.params } : { ...x.params },
+        visible: typeof patch.visible === 'boolean' ? patch.visible : x.visible,
+      };
+      _savePaneIndOverrides();
+      this._mirrorIndicators(pane);
+    },
+
+    /** Open the shared indicator settings dialog for ONE pane's copy. */
+    _openPaneIndicatorSettings(pane, id) {
+      const IM = window.IndicatorManager;
+      const x = (pane.indicators || []).find((r) => r.id === id);
+      const entry = IM && IM.getRegistry()[x && x.type];
+      if (!x || !entry || !window.IndicatorSettings) return;
+      const key = `${pane.tf}|${id}`;
+      const had = _paneIndOverrides[key] ? { ..._paneIndOverrides[key] } : null;
+      window.IndicatorSettings.open(
+        { id: x.id, type: x.type, params: { ...x.params }, visible: x.visible },
+        entry,
+        (newParams) => this._setPaneIndicator(pane, id, { params: newParams }),
+        () => {
+          // Cancel: back to exactly what the pane had before opening —
+          // including "no own settings yet" (keeps following the main chart).
+          if (had) _paneIndOverrides[key] = had; else delete _paneIndOverrides[key];
+          _savePaneIndOverrides();
+          this._mirrorIndicators(pane);
+        },
+      );
+    },
+
+    /** IndicatorManager.onChange → bring every open pane in line. */
+    _syncAllPaneIndicators() {
+      if (!this.active) return;
+      for (const pane of this.panes) if (pane.chart) this._mirrorIndicators(pane);
     },
 
     async _loadPaneData(pane) {
       if (!pane.chart || !window.App || !window.App.fetchOHLCV) return;
+      pane._noMoreOlder = false;   // new TF / fresh window — history paging starts over
       // Replay owns pane data once a cursor is picked — route there
       // instead (covers pane creation and TF switches that happen
       // mid-replay) so a plain live fetch never overwrites a
@@ -691,12 +1116,16 @@
         return;
       }
       try {
-        const bars = await window.App.fetchOHLCV(pane.tf, { limit: 1500 });
+        const bars = await window.App.fetchOHLCV(pane.tf, { limit: PANE_PAGE });
         // The pane may have been removed (or its TF changed again)
         // while this fetch was in flight — bail rather than apply
         // stale data to a live instance.
         if (!this.panes.includes(pane)) return;
-        pane.chart.applyNewData(bars, false);
+        // `more` = a full page came back, so older history may exist —
+        // lets KLineChart call the pane's loadMore when panned to its left
+        // edge (_wirePaneLoadMore). Replay windows keep `false`: their data
+        // is re-applied every update, and paging there is sync-driven.
+        pane.chart.applyNewData(bars, bars.length >= PANE_PAGE);
         this._syncSimOverlays();
       } catch (e) {
         console.warn('[pane_manager] failed to load pane data', pane.tf, e);
@@ -710,8 +1139,19 @@
      *  bands appear immediately instead of waiting for the next
      *  unrelated trade action. */
     _syncSimOverlays() {
+      // A pane that just got (new) bars lands on its own latest bar -
+      // with 同步時間 on, line it up with the main chart instead.
+      if (this.syncTime && this.active && window.App && window.App.chart && !this._syncingTime) {
+        this._syncTimeFrom(window.App.chart);
+      }
       if (window.SimOverlays && window.SimOverlays.sync) {
         try { window.SimOverlays.sync(); } catch (e) {}
+      }
+      // Same beat for the user's drawings: a pane's first bars (or a TF
+      // switch / replay reseed) need the main chart's drawings mirrored on
+      // — drawing.js skips unchanged copies, so this is cheap per tick.
+      if (window.Drawing && window.Drawing.syncPaneOverlays) {
+        try { window.Drawing.syncPaneOverlays(); } catch (e) {}
       }
     },
 
@@ -834,6 +1274,7 @@
           const bars = await window.App.fetchOHLCV(pane.tf, { end: endDate, limit });
           if (!this.panes.includes(pane)) return; // pane removed mid-fetch
           pane._replayBaseBars = bars;
+          pane._noMoreOlder = false;   // fresh window — history paging starts over
           // Fresh window → reset the forming-bar state so the next
           // sub-tick starts clean rather than extending a bar built
           // against the OLD (now-discarded) baseBars reference.

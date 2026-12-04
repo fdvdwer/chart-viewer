@@ -385,7 +385,7 @@
 
   function remove(chart, handle) {
     try {
-      chart.removeIndicator({ name: handle || KLC_NAME }, 'candle_pane');
+      chart.removeIndicator('candle_pane', handle || KLC_NAME);
     } catch (e) { /* ignore */ }
   }
 

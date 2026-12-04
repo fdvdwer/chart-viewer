@@ -557,7 +557,7 @@
     }, true, { id: 'candle_pane' });
   }
   function remove(chart, paneId) {
-    try { chart.removeIndicator({ name: KLC_NAME }, paneId || 'candle_pane'); } catch (e) { /* ignore */ }
+    try { chart.removeIndicator(paneId || 'candle_pane', KLC_NAME); } catch (e) { /* ignore */ }
     _eventsByPaneKey.delete(_paneKey(paneId));
   }
   function applyParams(chart, paneId, params, visible) {

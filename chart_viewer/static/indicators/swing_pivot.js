@@ -316,9 +316,11 @@
 
   function remove(chart, paneId) {
     try {
-      // overrideIndicator + removeIndicator both take (override, paneId)
-      // in v9 — paneId is the SECOND argument, not nested in the override.
-      chart.removeIndicator({ name: KLC_NAME }, paneId || 'candle_pane');
+      // KLineChart 9.8.10: overrideIndicator(override, paneId) takes an
+      // object first, but removeIndicator(paneId, name) takes two STRINGS —
+      // the object form ({ name }, paneId) is silently ignored (the
+      // indicator stayed on the chart until a reload).
+      chart.removeIndicator(paneId || 'candle_pane', KLC_NAME);
     } catch (e) { /* ignore */ }
   }
 

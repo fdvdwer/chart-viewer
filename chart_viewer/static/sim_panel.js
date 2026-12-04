@@ -16,6 +16,51 @@
  * horizontal line on the chart (sim_overlays.js).
  */
 (function () {
+  // Trade-mark colors (Panel.markColor): localStorage key + default per
+  // swatch (data-mark in the position-tool settings). Each also stores an
+  // opacity under `<key>.opacity`. The link keys predate this table, so
+  // colors picked with the old OS color inputs carry over.
+  const TRADE_MARK_COLORS = {
+    linkWin:    { storage: 'sim.tradeLinkWinColor',     fallback: '#26a69a' },
+    linkLoss:   { storage: 'sim.tradeLinkLossColor',    fallback: '#ef5350' },
+    longEntry:  { storage: 'sim.arrowColor.longEntry',  fallback: '#2962ff' },
+    longExit:   { storage: 'sim.arrowColor.longExit',   fallback: '#ef5350' },
+    shortEntry: { storage: 'sim.arrowColor.shortEntry', fallback: '#ef5350' },
+    shortExit:  { storage: 'sim.arrowColor.shortExit',  fallback: '#2962ff' },
+  };
+  // Trade-mark templates share the drawing / indicator template store
+  // (localStorage cache + /api/templates → user_data/templates.json),
+  // under their own bucket. drawing.js's boot sync adopts the server's
+  // whole object, so this bucket follows across machines too.
+  const TPL_STORE_KEY = 'chart_viewer_drawing_templates_v2';
+  const TRADE_MARK_TPL_BUCKET = 'sim:tradeMarks';
+  function _loadAllTpls() {
+    try { return JSON.parse(localStorage.getItem(TPL_STORE_KEY) || '{}'); }
+    catch (e) { return {}; }
+  }
+  function _getMarkTpls() {
+    const list = _loadAllTpls()[TRADE_MARK_TPL_BUCKET];
+    return Array.isArray(list) ? list : [];
+  }
+  function _setMarkTpls(list) {
+    const all = _loadAllTpls();
+    all[TRADE_MARK_TPL_BUCKET] = list;
+    try { localStorage.setItem(TPL_STORE_KEY, JSON.stringify(all)); } catch (e) {}
+    try {
+      fetch('/api/templates', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(all),
+      });
+    } catch (e) {}
+  }
+  /** '#rrggbb' + alpha → CSS color ('#rrggbb' itself when fully opaque). */
+  function _hexToRgba(hex, alpha) {
+    const m = /^#([0-9a-fA-F]{6})$/.exec(hex || '');
+    if (!m || !(alpha < 1)) return hex;
+    const n = parseInt(m[1], 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+
   // ------------------------------------------------------------------
   // SimController — single SimEngine instance + bar-feed integration.
   // Other modules (sim_overlays.js, sim_history.js later) read engine
@@ -245,7 +290,31 @@
      *  (= next bar's close), which is the very bug the spec calls out. */
     _tickNow() {
       const bar = this.getLatestBar();
-      if (bar) this.engine.processBar(bar);
+      if (!bar) return;
+      const fills = this.engine.processBar(bar);
+      // Same fill-time sharpening as onReplayTick — without it a market
+      // order clicked while replay is PAUSED mid-bar (say after the 04:52
+      // sub-tick on a 15m chart) got stamped with the coarse display bar's
+      // start (04:45), so the trade history and the fine-TF pane arrows /
+      // connector line landed up to a full display bar early.
+      this._sharpenFillTimes(fills, this._pausedFillTs(bar));
+    },
+
+    /** The precise time of a fill placed RIGHT NOW (replay paused,
+     *  between ticks): the last sub-tick replay has played — its close is
+     *  the bar.close the market fill just used. Clamped to the coarse
+     *  fill bar's own start: when the cursor sits exactly on a display-bar
+     *  boundary (the new bar is still a placeholder priced at the previous
+     *  sub-tick's close), the last played sub-tick belongs to the PREVIOUS
+     *  display bar, and stamping that would move the fill out of the bar
+     *  the engine actually matched against. null outside replay (live
+     *  fills already carry the real latest bar's time). */
+    _pausedFillTs(bar) {
+      const R = window.Replay;
+      if (!R || !R.active || !Array.isArray(R.subBars)) return null;
+      const lastSub = R.subBars[R.cursorIdx - 1];
+      if (!lastSub || !Number.isFinite(lastSub.timestamp)) return null;
+      return Math.max(lastSub.timestamp, bar.timestamp);
     },
 
     /** Place an order on the active branch.
@@ -301,6 +370,48 @@
       Panel.refresh();
       Overlays.sync();
       return id;
+    },
+
+    /** Place one or more ENTRY orders that each carry an attached TP / SL
+     *  (TradingView-style: the brackets ride along unarmed and arm when
+     *  the entry fills — no post-fill proposal step). `entries` =
+     *  [{ side, type, qty, price?, stopPrice?, takeProfit?, stopLoss? }].
+     *  With `oco: true` (exactly two entries) the entries are linked OCO —
+     *  the "fade both sides" pair: whichever fills first cancels the other
+     *  together with its TP/SL. Same fork gate / branch stamp / bar
+     *  context as placeOrder. Returns the placeBracket results, or null. */
+    async placeEntriesWithBrackets(entries, opts) {
+      if (!this.engine || !Array.isArray(entries) || !entries.length) return null;
+      const forkOk = await this._maybePromptCursorJumpFork();
+      if (!forkOk) return null;
+      const branchId = (window.BranchEngine && window.BranchEngine.activeBranchId) || 'main';
+      const nowBar = this.getLatestBar();
+      const atBarTs = nowBar ? nowBar.timestamp : null;
+      const results = [];
+      try {
+        for (const en of entries) {
+          const { takeProfit, stopLoss, ...entry } = en;
+          results.push(this.engine.placeBracket({
+            entry: { ...entry, branchId, atBarTs },
+            takeProfit: Number.isFinite(takeProfit) ? takeProfit : undefined,
+            stopLoss: Number.isFinite(stopLoss) ? stopLoss : undefined,
+            branchId,
+          }));
+        }
+        if (opts && opts.oco && results.length === 2) {
+          this.engine.linkOco(results[0].entryId, results[1].entryId);
+        }
+      } catch (e) {
+        console.warn('[sim] placeEntriesWithBrackets failed', e.message);
+        for (const r of results) { try { this.engine.cancelOrder(r.entryId); } catch (err) {} }
+        Panel.flashError(e.message);
+        return null;
+      }
+      this._tickNow();
+      this._markDirty();
+      Panel.refresh();
+      Overlays.sync();
+      return results;
     },
 
     /** branching-replay-spec §3.2.3 — gate before every placeOrder.
@@ -419,46 +530,50 @@
       // need to PUT every tick or replay would hammer the server.
       let fills = null;
       if (bar) fills = this.engine.processBar(bar);
-      // Sharpen just-filled orders' recorded time to the exact sub-tick
-      // replay.js just processed (preciseTs = that sub-bar's own
-      // timestamp), rather than leaving filledAtBarTs pinned to the
-      // coarse DISPLAY-TF bar's start that processBar matched against.
-      // Whether/which orders fill is untouched (still decided against
-      // the coarse bar — see replay.js's call site comment for why);
-      // this only corrects what gets DISPLAYED as the fill time — trade
-      // history, and multi-timeframe pane arrows, which floor-lookup a
-      // bar by this timestamp and could land up to a full display-bar
-      // early otherwise.
-      if (Array.isArray(fills) && fills.length && Number.isFinite(preciseTs)) {
-        for (const order of fills) order.filledAtBarTs = preciseTs;
-        // A fill that opens or fully closes a position ALSO stamps
-        // pos.openedAtBarTs / pos.closedAtBarTs with the same coarse
-        // bar.timestamp (sim_engine.js's _newPosition /
-        // _applyOrderToPosition) — those live on the POSITION, not the
-        // order, so the loop above never reaches them. sim_overlays.js's
-        // _syncTradeLinks (the entry↔exit connector line) keys off
-        // pos.closedAtBarTs specifically, not the exit order's own
-        // filledAtBarTs, so without this it kept showing the coarse
-        // boundary even after the trade-arrow (which DOES read the
-        // order) was already fixed — the exact "arrow lands on 06:17,
-        // connector line still lands on 06:15" split the user caught.
-        // Guarded to the position's FIRST entry order so a scale-in
-        // add doesn't overwrite the original open time.
-        for (const pos of this.engine.getPositions()) {
-          const firstEntryId = pos.entryOrderIds && pos.entryOrderIds[0];
-          if (firstEntryId != null && fills.some(o => o.id === firstEntryId)) {
-            pos.openedAtBarTs = preciseTs;
-          }
-        }
-        for (const pos of this.engine.getPositionHistory()) {
-          if (pos.exitOrderIds && pos.exitOrderIds.some(id => fills.some(o => o.id === id))) {
-            pos.closedAtBarTs = preciseTs;
-          }
-        }
-      }
+      // preciseTs = the sub-bar replay.js just processed.
+      this._sharpenFillTimes(fills, preciseTs);
       if (Array.isArray(fills) && fills.length) this._markDirty();
       Panel.refresh();
       Overlays.sync();
+    },
+
+    /** Re-stamp just-filled orders with the exact sub-tick time
+     *  (preciseTs), rather than leaving filledAtBarTs pinned to the
+     *  coarse DISPLAY-TF bar's start that processBar matched against.
+     *  Whether/which orders fill is untouched (still decided against
+     *  the coarse bar — see replay.js's call site comment for why);
+     *  this only corrects what gets DISPLAYED as the fill time — trade
+     *  history, and multi-timeframe pane arrows, which floor-lookup a
+     *  bar by this timestamp and could land up to a full display-bar
+     *  early otherwise. Shared by onReplayTick (a tick crossed a level)
+     *  and _tickNow (an order placed while paused). */
+    _sharpenFillTimes(fills, preciseTs) {
+      if (!Array.isArray(fills) || !fills.length || !Number.isFinite(preciseTs)) return;
+      for (const order of fills) order.filledAtBarTs = preciseTs;
+      // A fill that opens or fully closes a position ALSO stamps
+      // pos.openedAtBarTs / pos.closedAtBarTs with the same coarse
+      // bar.timestamp (sim_engine.js's _newPosition /
+      // _applyOrderToPosition) — those live on the POSITION, not the
+      // order, so the loop above never reaches them. sim_overlays.js's
+      // _syncTradeLinks (the entry↔exit connector line) keys off
+      // pos.closedAtBarTs specifically, not the exit order's own
+      // filledAtBarTs, so without this it kept showing the coarse
+      // boundary even after the trade-arrow (which DOES read the
+      // order) was already fixed — the exact "arrow lands on 06:17,
+      // connector line still lands on 06:15" split the user caught.
+      // Guarded to the position's FIRST entry order so a scale-in
+      // add doesn't overwrite the original open time.
+      for (const pos of this.engine.getPositions()) {
+        const firstEntryId = pos.entryOrderIds && pos.entryOrderIds[0];
+        if (firstEntryId != null && fills.some(o => o.id === firstEntryId)) {
+          pos.openedAtBarTs = preciseTs;
+        }
+      }
+      for (const pos of this.engine.getPositionHistory()) {
+        if (pos.exitOrderIds && pos.exitOrderIds.some(id => fills.some(o => o.id === id))) {
+          pos.closedAtBarTs = preciseTs;
+        }
+      }
     },
 
     /** Delete one trade (open or closed) by positionId. Wipes the
@@ -599,10 +714,31 @@
       });
 
       // Inputs that affect the bid/ask + CTA labels
-      ['sim-qty', 'sim-price', 'sim-stop'].forEach(id => {
+      ['sim-qty', 'sim-price', 'sim-stop', 'sim-oco-sell', 'sim-oco-buy'].forEach(id => {
         const inp = document.getElementById(id);
         if (inp) inp.addEventListener('input', () => this.refresh());
       });
+
+      // Attached TP / SL (ticks + on/off), remembered across sessions so a
+      // trader laying out several OCO pairs sets them once.
+      for (const leg of ['tp', 'sl']) {
+        const cb  = document.getElementById(`sim-${leg}-on`);
+        const inp = document.getElementById(`sim-${leg}-ticks`);
+        const pref = this._bracketPref(leg);
+        if (cb)  cb.checked = pref.on;
+        if (inp) { inp.value = String(pref.ticks); inp.disabled = !pref.on; }
+        const save = () => {
+          const ticks = Math.max(1, Math.round(parseFloat(inp && inp.value) || 0));
+          try {
+            localStorage.setItem(`sim.bracket.${leg}On`, cb && cb.checked ? '1' : '0');
+            if (inp && parseFloat(inp.value) > 0) localStorage.setItem(`sim.bracket.${leg}Ticks`, String(ticks));
+          } catch (e) { /* ignore */ }
+          if (inp) inp.disabled = !(cb && cb.checked);
+          this.refresh();
+        };
+        if (cb)  cb.addEventListener('change', save);
+        if (inp) inp.addEventListener('input', save);
+      }
 
       // sim-multi-tp-feature: persisted qty increment ("單位"). The step
       // field drives the qty spinner's increment and is remembered across
@@ -627,45 +763,17 @@
         });
       }
 
-      // Entry↔exit connector line toggle (MultiCharts-style, user request):
-      // a dashed line from the entry bar to the exit bar (or to "now" while
-      // still open), colored by side. Lives in the position-tool-settings
-      // popover for discoverability even though it's a display pref, not a
-      // sizing setting — there's no other settings surface for chart
-      // overlays today. Persisted client-side (matches sim.qtyUnit's own
-      // pattern) and applied immediately, no explicit save step needed.
-      const linkCb = document.getElementById('ps-show-trade-link');
-      if (linkCb) {
-        linkCb.checked = this.showTradeLink();
-        linkCb.addEventListener('change', () => {
-          try { localStorage.setItem('sim.showTradeLink', linkCb.checked ? '1' : '0'); } catch (e) {}
-          if (window.SimOverlays && window.SimOverlays.sync) window.SimOverlays.sync();
-        });
-      }
-      // Per-outcome colors (MultiCharts calls these 獲利/虧損 line color —
-      // user wants them user-adjustable, not the fixed by-side green/red
-      // this shipped with first). Same immediate-apply / localStorage
-      // pattern as the checkbox above.
-      const linkWinInp  = document.getElementById('ps-trade-link-win-color');
-      const linkLossInp = document.getElementById('ps-trade-link-loss-color');
-      if (linkWinInp) {
-        linkWinInp.value = this.tradeLinkColor('win');
-        linkWinInp.addEventListener('input', () => {
-          try { localStorage.setItem('sim.tradeLinkWinColor', linkWinInp.value); } catch (e) {}
-          if (window.SimOverlays && window.SimOverlays.sync) window.SimOverlays.sync();
-        });
-      }
-      if (linkLossInp) {
-        linkLossInp.value = this.tradeLinkColor('loss');
-        linkLossInp.addEventListener('input', () => {
-          try { localStorage.setItem('sim.tradeLinkLossColor', linkLossInp.value); } catch (e) {}
-          if (window.SimOverlays && window.SimOverlays.sync) window.SimOverlays.sync();
-        });
-      }
+      // Trade marks (position-tool settings › 交易標記): entry↔exit
+      // connector-line toggle + win/loss colors, and the four entry/exit
+      // triangle colors — drawing-tool color swatches + a template menu.
+      // Display prefs, persisted client-side and applied immediately.
+      this._wireTradeMarks();
 
       // CTAs
       document.getElementById('sim-cta-buy').addEventListener('click', () => this.submit('buy'));
       document.getElementById('sim-cta-sell').addEventListener('click', () => this.submit('sell'));
+      const ocoCta = document.getElementById('sim-cta-oco');
+      if (ocoCta) ocoCta.addEventListener('click', () => this.submitOco());
 
       // Position view: 平倉
       const closeBtn = document.getElementById('sim-pos-close');
@@ -1000,8 +1108,27 @@
       const priceLabel = document.getElementById('sim-price-label');
       const needsPrice = (type === 'limit' || type === 'stop_limit');
       const needsStop  = (type === 'stop'  || type === 'stop_limit');
+      const isOco = type === 'oco';
       priceRow.classList.toggle('hidden', !needsPrice);
       stopRow.classList.toggle('hidden', !needsStop);
+      this.el.querySelectorAll('[data-sim-field="oco"]').forEach(r => r.classList.toggle('hidden', !isOco));
+      // TP / SL ride on every resting entry (not market — its fill already
+      // has the chart-side +TP/+SL proposal flow).
+      this.el.querySelectorAll('[data-sim-field="bracket"]').forEach(r => r.classList.toggle('hidden', type === 'market'));
+      document.getElementById('sim-cta-oco').classList.toggle('hidden', !isOco);
+      document.getElementById('sim-cta-buy').classList.toggle('hidden', isOco);
+      document.getElementById('sim-cta-sell').classList.toggle('hidden', isOco);
+      if (isOco) {
+        // Default the pair to +-N ticks around the current price (N = the
+        // last OCO distance used), so a first click gives a sane spread.
+        const bar0 = Controller.getLatestBar();
+        const tick0 = (Controller.spec && Controller.spec.tickSize) || 0.25;
+        const off = this._ocoOffsetTicks();
+        const sellInp = document.getElementById('sim-oco-sell');
+        const buyInp  = document.getElementById('sim-oco-buy');
+        if (bar0 && !sellInp.value) sellInp.value = this._roundTick(bar0.close + off * tick0).toFixed(2);
+        if (bar0 && !buyInp.value)  buyInp.value  = this._roundTick(bar0.close - off * tick0).toFixed(2);
+      }
       if (priceLabel) priceLabel.textContent = (window.I18n && window.I18n.t)
         ? window.I18n.t('sim.fieldLimitPrice') : '限價';
       // Pre-fill price/stop with the latest bar's close so the user
@@ -1048,6 +1175,69 @@
         if (!Number.isFinite(stop))  { this.flashError(t_('sim.errTriggerRequired')); return; }
       }
       this._createDraftPending({ side, type: t, qty, price, stopPrice: stop });
+    },
+
+    /** OCO pair: sell limit above + buy limit below, linked so the first
+     *  fill cancels the other; each carries the panel's TP / SL. Placed
+     *  straight into the engine (no chart draft) — the two pending
+     *  tickets are draggable afterwards, and their TP/SL follow. */
+    submitOco() {
+      const t_ = (window.I18n && window.I18n.t) || ((k) => k);
+      const qty  = parseFloat(document.getElementById('sim-qty').value);
+      const sell = parseFloat(document.getElementById('sim-oco-sell').value);
+      const buy  = parseFloat(document.getElementById('sim-oco-buy').value);
+      if (!(qty > 0)) { this.flashError(t_('sim.errQtyZero')); return; }
+      if (!Number.isFinite(sell) || !Number.isFinite(buy) || !(sell > buy)) {
+        this.flashError(t_('sim.errOcoOrder'));
+        return;
+      }
+      // Remember the distance used (ticks from the current price) as the
+      // next pair's default.
+      const bar = Controller.getLatestBar();
+      const tick = (Controller.spec && Controller.spec.tickSize) || 0.25;
+      if (bar) {
+        const off = Math.round(Math.min(sell - bar.close, bar.close - buy) / tick);
+        if (off > 0) { try { localStorage.setItem('sim.ocoOffsetTicks', String(off)); } catch (e) {} }
+      }
+      const sellPx = this._roundTick(sell), buyPx = this._roundTick(buy);
+      Controller.placeEntriesWithBrackets([
+        { side: 'sell', type: 'limit', qty, price: sellPx, ...this._bracketPrices('sell', sellPx) },
+        { side: 'buy',  type: 'limit', qty, price: buyPx,  ...this._bracketPrices('buy',  buyPx) },
+      ], { oco: true });
+      // Re-seed the fields around the current price for the next pair.
+      document.getElementById('sim-oco-sell').value = '';
+      document.getElementById('sim-oco-buy').value = '';
+      this.setType('oco');
+    },
+
+    /** Remembered attached-bracket setting for 'tp' | 'sl'. */
+    _bracketPref(leg) {
+      let on = false, ticks = leg === 'tp' ? 40 : 20;
+      try {
+        on = localStorage.getItem(`sim.bracket.${leg}On`) === '1';
+        const v = parseInt(localStorage.getItem(`sim.bracket.${leg}Ticks`), 10);
+        if (v > 0) ticks = v;
+      } catch (e) { /* ignore */ }
+      return { on, ticks };
+    },
+    /** TP / SL prices for an entry at `entryPrice` on `side`, from the
+     *  panel's ticks (only the enabled legs). */
+    _bracketPrices(side, entryPrice) {
+      const tick = (Controller.spec && Controller.spec.tickSize) || 0.25;
+      const dir = side === 'buy' ? 1 : -1;
+      const out = {};
+      const tp = this._bracketPref('tp'), sl = this._bracketPref('sl');
+      if (tp.on) out.takeProfit = this._roundTick(entryPrice + dir * tp.ticks * tick);
+      if (sl.on) out.stopLoss   = this._roundTick(entryPrice - dir * sl.ticks * tick);
+      return out;
+    },
+    _ocoOffsetTicks() {
+      try { const v = parseInt(localStorage.getItem('sim.ocoOffsetTicks'), 10); if (v > 0) return v; } catch (e) {}
+      return 20;
+    },
+    _roundTick(price) {
+      const tick = (Controller.spec && Controller.spec.tickSize) || 0.25;
+      return Math.round(price / tick) * tick;
     },
 
     /** Re-render every dynamic part of the panel from current engine state. */
@@ -1148,6 +1338,16 @@
               && Number.isFinite(parseFloat(document.getElementById('sim-stop').value))));
       document.getElementById('sim-cta-buy').disabled  = !valid;
       document.getElementById('sim-cta-sell').disabled = !valid;
+      const ocoCta = document.getElementById('sim-cta-oco');
+      if (ocoCta) {
+        const sp = parseFloat(document.getElementById('sim-oco-sell').value);
+        const bp = parseFloat(document.getElementById('sim-oco-buy').value);
+        ocoCta.textContent = t_('sim.ctaOco', {
+          sell: Number.isFinite(sp) ? sp.toFixed(2) : '?',
+          buy:  Number.isFinite(bp) ? bp.toFixed(2) : '?',
+        });
+        ocoCta.disabled = !(qty > 0 && Number.isFinite(sp) && Number.isFinite(bp) && sp > bp);
+      }
     },
 
     _renderPositionView(pos) {
@@ -1281,18 +1481,245 @@
       try { return localStorage.getItem('sim.showTradeLink') === '1'; }
       catch (e) { return false; }
     },
-    /** User-adjustable connector-line color for the 'win' or 'loss'
-     *  outcome (position-tool-settings color pickers). Defaults match
-     *  chart_viewer's existing S/D-zone green/red so the line looks
-     *  right out of the box before anyone touches the picker. */
-    tradeLinkColor(kind) {
-      const key = kind === 'loss' ? 'sim.tradeLinkLossColor' : 'sim.tradeLinkWinColor';
-      const fallback = kind === 'loss' ? '#ef5350' : '#26a69a';
+    /** A trade-mark swatch's current {hex, opacity} (TRADE_MARK_COLORS
+     *  key). Defaults match the chart's original fixed colors, so nothing
+     *  changes until the user picks one. */
+    markColor(name) {
+      const k = TRADE_MARK_COLORS[name];
+      if (!k) return { hex: '#2962ff', opacity: 1 };
+      let hex = k.fallback, opacity = 1;
       try {
-        const v = localStorage.getItem(key);
-        if (v && /^#[0-9a-fA-F]{6}$/.test(v)) return v;
+        const v = localStorage.getItem(k.storage);
+        if (v && /^#[0-9a-fA-F]{6}$/.test(v)) hex = v;
+        const o = parseFloat(localStorage.getItem(k.storage + '.opacity'));
+        if (Number.isFinite(o) && o >= 0 && o <= 1) opacity = o;
       } catch (e) { /* ignore */ }
-      return fallback;
+      return { hex, opacity };
+    },
+    _setMarkColor(name, hex, opacity) {
+      const k = TRADE_MARK_COLORS[name];
+      if (!k || !/^#[0-9a-fA-F]{6}$/.test(hex || '')) return;
+      try {
+        localStorage.setItem(k.storage, hex);
+        localStorage.setItem(k.storage + '.opacity', String(Number.isFinite(opacity) ? opacity : 1));
+      } catch (e) { /* ignore */ }
+    },
+    /** Connector-line color (CSS) for the 'win' or 'loss' outcome. */
+    tradeLinkColor(kind) {
+      const c = this.markColor(kind === 'loss' ? 'linkLoss' : 'linkWin');
+      return _hexToRgba(c.hex, c.opacity);
+    },
+    /** {hex, opacity} of the chart's entry / exit trade triangle per side
+     *  ('long'|'short') × event ('entry'|'exit'). Defaults reproduce the
+     *  original direction rule: up triangles (long entry, short exit)
+     *  blue, down triangles (long exit, short entry) red. */
+    tradeArrowColor(side, event) {
+      return this.markColor((side === 'short' ? 'short' : 'long') + (event === 'exit' ? 'Exit' : 'Entry'));
+    },
+
+    // ---- 交易標記 settings section --------------------------------------
+
+    _marksState() {
+      const colors = {};
+      for (const name of Object.keys(TRADE_MARK_COLORS)) colors[name] = this.markColor(name);
+      return { showLink: this.showTradeLink(), colors };
+    },
+    /** Apply a whole trade-mark set (a template, or the defaults when
+     *  `state` is null): store it, refresh the swatches, redraw. */
+    _applyMarksState(state) {
+      for (const [name, k] of Object.entries(TRADE_MARK_COLORS)) {
+        const c = state && state.colors && state.colors[name];
+        if (c) this._setMarkColor(name, c.hex, c.opacity);
+        else {
+          try { localStorage.removeItem(k.storage); localStorage.removeItem(k.storage + '.opacity'); } catch (e) {}
+        }
+      }
+      const show = !!(state && state.showLink);
+      try { localStorage.setItem('sim.showTradeLink', show ? '1' : '0'); } catch (e) {}
+      this._refreshMarksUI();
+      if (window.SimOverlays && window.SimOverlays.sync) window.SimOverlays.sync();
+    },
+    _refreshMarksUI() {
+      const cb = document.getElementById('ps-show-trade-link');
+      if (cb) cb.checked = this.showTradeLink();
+      document.querySelectorAll('.ps-mark-swatch[data-mark]').forEach((sw) => {
+        const c = this.markColor(sw.dataset.mark);
+        sw.dataset.color = c.hex;
+        sw.dataset.opacity = String(c.opacity);
+        sw.style.background = _hexToRgba(c.hex, c.opacity);
+      });
+    },
+    _wireTradeMarks() {
+      const sync = () => { if (window.SimOverlays && window.SimOverlays.sync) window.SimOverlays.sync(); };
+      const cb = document.getElementById('ps-show-trade-link');
+      if (cb) cb.addEventListener('change', () => {
+        try { localStorage.setItem('sim.showTradeLink', cb.checked ? '1' : '0'); } catch (e) {}
+        sync();
+      });
+      // Swatches open the drawing tools' palette / custom / opacity popover.
+      document.querySelectorAll('.ps-mark-swatch[data-mark]').forEach((sw) => {
+        sw.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const D = window.Drawing;
+          if (!D || !D.openGenericColorPicker) return;
+          const c = this.markColor(sw.dataset.mark);
+          this._markPickerOpen = true;
+          D.openGenericColorPicker(sw, c.hex, c.opacity, (hex, op) => {
+            this._setMarkColor(sw.dataset.mark, hex, op);
+            this._refreshMarksUI();
+            sync();
+          });
+        });
+      });
+      // That popover only auto-closes inside the dialogs that opened it,
+      // so close it here on a click outside it / the swatches.
+      document.addEventListener('mousedown', (e) => {
+        if (!this._markPickerOpen || e.button !== 0) return;
+        const pop = document.getElementById('sp-color-pop');
+        if (!pop || pop.classList.contains('hidden')) { this._markPickerOpen = false; return; }
+        if (pop.contains(e.target) || e.target.closest('.ps-mark-swatch')) return;
+        this._markPickerOpen = false;
+        if (window.Drawing && window.Drawing.hideColorPopover) window.Drawing.hideColorPopover();
+      }, true);
+      // Reflect stored values whenever the settings dialog opens.
+      const gear = document.getElementById('btn-position-settings');
+      if (gear) gear.addEventListener('click', () => this._refreshMarksUI());
+      this._refreshMarksUI();
+      this._wireMarksTemplates();
+    },
+
+    // ---- 交易標記 › 範本 (same flow as the drawing / indicator templates) ----
+
+    _wireMarksTemplates() {
+      const btn   = document.getElementById('ps-marks-tpl-btn');
+      const pop   = document.getElementById('ps-marks-tpl-pop');
+      const modal = document.getElementById('ps-tpl-name-modal');
+      if (!btn || !pop || !modal) return;
+      const t_ = (k, d) => {
+        const v = (window.I18n && window.I18n.t) ? window.I18n.t(k) : null;
+        return (v && v !== k) ? v : d;
+      };
+      const hidePop = () => pop.classList.add('hidden');
+      const renderList = () => {
+        const list = document.getElementById('ps-marks-tpl-list');
+        if (!list) return;
+        list.innerHTML = '';
+        const tpls = _getMarkTpls();
+        if (!tpls.length) return;
+        const sep = document.createElement('div');
+        sep.className = 'tpl-sep';
+        list.appendChild(sep);
+        const delLabel = t_('panel.drawing.tplDelete', '刪除');
+        for (const t of tpls) {
+          const row = document.createElement('div');
+          row.className = 'tpl-item';
+          row.innerHTML = `<span class="tpl-name"></span><span class="tpl-del" title="${delLabel}">✕</span>`;
+          row.querySelector('.tpl-name').textContent = t.name;
+          row.addEventListener('click', (e) => {
+            if (e.target.closest('.tpl-del')) return;
+            this._applyMarksState(t.state);
+            hidePop();
+          });
+          row.querySelector('.tpl-del').addEventListener('click', (e) => {
+            e.stopPropagation();
+            _setMarkTpls(_getMarkTpls().filter(x => x.name !== t.name));
+            renderList();
+          });
+          list.appendChild(row);
+        }
+      };
+
+      // Save-as name modal.
+      const input    = document.getElementById('ps-tpl-name-input');
+      const confirm  = document.getElementById('ps-tpl-name-confirm');
+      const existing = document.getElementById('ps-tpl-name-existing');
+      const hideModal = () => {
+        if (existing) existing.classList.add('hidden');
+        modal.classList.add('hidden');
+      };
+      const showModal = () => {
+        input.value = '';
+        confirm.disabled = true;
+        if (existing) existing.classList.add('hidden');
+        modal.classList.remove('hidden');
+        setTimeout(() => input.focus(), 50);
+      };
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!pop.classList.contains('hidden')) { hidePop(); return; }
+        renderList();
+        pop.classList.remove('hidden');
+        // Drop down from the button; flip up only when there's no room.
+        const r = btn.getBoundingClientRect();
+        const w = pop.offsetWidth, h = pop.offsetHeight;
+        let top = r.bottom + 4;
+        if (top + h > window.innerHeight - 5) top = Math.max(5, r.top - h - 4);
+        pop.style.left = Math.max(5, r.right - w) + 'px';
+        pop.style.top = top + 'px';
+      });
+      document.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || pop.classList.contains('hidden')) return;
+        if (pop.contains(e.target) || e.target.closest('#ps-marks-tpl-btn')) return;
+        hidePop();
+      }, true);
+      pop.querySelectorAll('.tpl-action').forEach((el) => {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          hidePop();
+          if (el.dataset.act === 'save-as') showModal();
+          else if (el.dataset.act === 'apply-defaults') this._applyMarksState(null);
+        });
+      });
+
+      document.getElementById('ps-tpl-name-close').addEventListener('click', hideModal);
+      document.getElementById('ps-tpl-name-cancel').addEventListener('click', hideModal);
+      input.addEventListener('input', () => {
+        confirm.disabled = !input.value.trim();
+        if (existing) existing.classList.add('hidden');
+      });
+      input.addEventListener('keydown', (e) => {
+        // Keep typing (digits, Enter, Esc) away from the chart's hotkeys.
+        e.stopPropagation();
+        if (e.key === 'Enter' && !confirm.disabled) { e.preventDefault(); confirm.click(); }
+        else if (e.key === 'Escape') { e.preventDefault(); hideModal(); }
+      });
+      document.getElementById('ps-tpl-name-dropdown-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!existing) return;
+        if (!existing.classList.contains('hidden')) { existing.classList.add('hidden'); return; }
+        existing.innerHTML = '';
+        const tpls = _getMarkTpls();
+        if (!tpls.length) {
+          const el = document.createElement('div');
+          el.className = 'tpl-empty';
+          el.textContent = t_('panel.drawing.tplEmpty', '（尚無模板）');
+          existing.appendChild(el);
+        }
+        for (const t of tpls) {
+          const row = document.createElement('div');
+          row.className = 'tpl-item';
+          row.textContent = t.name;
+          row.addEventListener('click', () => {
+            input.value = t.name;
+            confirm.disabled = !t.name;
+            existing.classList.add('hidden');
+          });
+          existing.appendChild(row);
+        }
+        existing.classList.remove('hidden');
+      });
+      confirm.addEventListener('click', () => {
+        const name = (input.value || '').trim();
+        if (!name) return;
+        const list = _getMarkTpls();
+        const entry = { name, state: this._marksState() };
+        const idx = list.findIndex(t => t.name === name);
+        if (idx >= 0) list[idx] = entry;     // overwrite by name
+        else list.push(entry);
+        _setMarkTpls(list);
+        hideModal();
+      });
     },
 
     _renderExitLevels(pos) {
@@ -2289,7 +2716,26 @@
       const _typeKeys = { limit: 'sim.typeLimit', stop: 'sim.typeStop', stop_limit: 'sim.typeStopLimit' };
       const typeLabel = _typeKeys[order.type] ? t_(_typeKeys[order.type]) : order.type;
       const typeEl = el.querySelector('.type-label');
-      if (typeEl) typeEl.textContent = typeLabel;
+      if (typeEl) typeEl.textContent = this._isOcoLinked(order) ? `${typeLabel} · ${t_('sim.ocoTag')}` : typeLabel;
+    },
+
+    /** True when `order` is OCO-paired with a sibling that is still pending. */
+    _isOcoLinked(order) {
+      if (!order || !order.ocoSiblingId || order.bracketParentId) return false;
+      const sib = Controller.engine && Controller.engine.getOrder(order.ocoSiblingId);
+      return !!(sib && sib.status === 'pending');
+    },
+    /** Unarmed TP / SL prices attached to a pending entry (for display). */
+    _attachedLegs(order) {
+      const eng = Controller.engine;
+      if (!eng || !order) return { tp: null, sl: null };
+      let tp = null, sl = null;
+      for (const c of eng.getPendingOrders()) {
+        if (c.bracketParentId !== order.id || c.active) continue;
+        if (c.type === 'limit') tp = c.price;
+        else if (c.type === 'stop' || c.type === 'stop_limit') sl = c.stopPrice;
+      }
+      return { tp, sl };
     },
 
     /** Wire vertical drag on the « segment of a pending-order ticket.
@@ -2619,13 +3065,22 @@
       // Hand to engine. SimController.placeOrder applies the same-bar
       // defer rule via atBarTs, so the active ticket appears as pending
       // (per earlier fix), not insta-filled.
-      Controller.placeOrder({
+      const order = {
         side: draft.side,
         type: draft.type,
         qty: draft.qty,
         price: draft.price,
         stopPrice: draft.stopPrice,
-      });
+      };
+      // Attached TP / SL (panel ticks), measured from the entry's own
+      // trigger price — the stop price for a stop, the limit otherwise.
+      const ref = draft.type === 'stop' ? draft.stopPrice : draft.price;
+      const br = Number.isFinite(ref) ? this._bracketPrices(draft.side, ref) : {};
+      if (Number.isFinite(br.takeProfit) || Number.isFinite(br.stopLoss)) {
+        Controller.placeEntriesWithBrackets([{ ...order, ...br }]);
+      } else {
+        Controller.placeOrder(order);
+      }
     },
 
     /** Tear down the current draft (× click or replaced by new draft). */
@@ -2652,6 +3107,13 @@
      *  are accessible (spec §7 visibility rule). */
     _maybeStartProposal(pos) {
       if (this._dispositioned.has(pos.id)) return;
+      // TP / SL were attached at placement and armed by the fill — the
+      // position is already bracketed, nothing to propose.
+      const legs = this._exitLegsOf(pos);
+      if (legs && ((legs.tps && legs.tps.length) || (legs.sls && legs.sls.length))) {
+        this._dispositioned.add(pos.id);
+        return;
+      }
       if (this.proposalState.active && this.proposalState.positionId === pos.id) return;
       this.proposalState = {
         active: true,
@@ -2939,9 +3401,15 @@
         const sideBadge = o.side === 'buy' ? t_('sim.btnBuy').charAt(0) : t_('sim.btnSell').charAt(0);
         const typeLabel = _typeKeys[o.type] ? t_(_typeKeys[o.type]) : o.type;
         const cancelTitle = t_('sim.tooltipCancelOrder');
+        const legs = this._attachedLegs(o);
+        const extra = [
+          this._isOcoLinked(o) ? t_('sim.ocoTag') : null,
+          Number.isFinite(legs.tp) ? `${t_('sim.legTp')} ${legs.tp.toFixed(2)}` : null,
+          Number.isFinite(legs.sl) ? `${t_('sim.legSl')} ${legs.sl.toFixed(2)}` : null,
+        ].filter(Boolean).join(' · ');
         row.innerHTML = `
           <span class="badge">${sideBadge}</span>
-          <span class="meta">${typeLabel}  ${o.qty}</span>
+          <span class="meta">${typeLabel}  ${o.qty}${extra ? ' · ' + extra : ''}</span>
           <span class="price">${o.type === 'stop' ? o.stopPrice.toFixed(2) : (o.price != null ? o.price.toFixed(2) : '—')}</span>
           <button class="x-btn" title="${cancelTitle}">✕</button>
         `;

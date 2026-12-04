@@ -37,7 +37,18 @@
     _saveTimer: null,
     _wired: false,
     _klineRegistered: new Set(),   // types whose KLineChart template has been registered
+    _listeners: [],        // onChange subscribers (multi-TF panes mirror the active set)
   };
+
+  /** Subscribe to any change of the active indicator set — add, remove,
+   *  show/hide, settings, and the initial restore. pane_manager.js uses it
+   *  to keep every multi-TF pane's indicators in step with the main chart. */
+  function onChange(fn) {
+    if (typeof fn === 'function') IM._listeners.push(fn);
+  }
+  function _emitChange() {
+    for (const fn of IM._listeners) { try { fn(); } catch (e) { console.warn('[IndicatorManager] onChange listener failed', e); } }
+  }
 
   function _t(key, fallback) {
     return (window.I18n && window.I18n.t)
@@ -96,6 +107,7 @@
     IM.active.push(instance);
     _renderLegend();
     _schedulePersist();
+    _emitChange();
     return instance;
   }
 
@@ -110,6 +122,7 @@
     IM.active.splice(idx, 1);
     _renderLegend();
     _schedulePersist();
+    _emitChange();
   }
 
   // Push the indicator instance's CURRENT state (params + visibility) to
@@ -131,12 +144,14 @@
     _flushToChart(inst);
     _renderLegend();
     _schedulePersist();
+    _emitChange();
   }
 
   function _applyParams(instance, params) {
     instance.params = { ...params };
     _flushToChart(instance);
     _schedulePersist();
+    _emitChange();
   }
 
   function openSettings(instanceId) {
@@ -219,7 +234,17 @@
     }
   }
 
-  function _renderRow(instance) {
+  /** One legend row (name + eye / gear / trash). `actions` overrides what
+   *  the three buttons do — the main legend acts on the main chart, a
+   *  multi-TF pane's legend (pane_manager.js) passes its own toggle /
+   *  settings handlers so each chart keeps its own visibility and params,
+   *  while trash still removes the indicator everywhere. */
+  function _renderRow(instance, actions) {
+    const act = actions || {
+      toggle:   () => setVisibility(instance.id, !instance.visible),
+      settings: () => openSettings(instance.id),
+      remove:   () => removeIndicator(instance.id),
+    };
     const entry = IM.registry[instance.type] || {};
     const row = document.createElement('div');
     row.className = 'indicator-legend-row';
@@ -246,7 +271,7 @@
       : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17.94 17.94A10.06 10.06 0 0 1 12 19c-7 0-11-7-11-7a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 7 11 7a18.4 18.4 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/><path d="M14.12 14.12a3 3 0 0 1-4.24-4.24"/></svg>';
     eye.addEventListener('click', (e) => {
       e.stopPropagation();
-      setVisibility(instance.id, !instance.visible);
+      act.toggle();
     });
     icons.appendChild(eye);
 
@@ -258,7 +283,7 @@
     gear.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
     gear.addEventListener('click', (e) => {
       e.stopPropagation();
-      openSettings(instance.id);
+      act.settings();
     });
     icons.appendChild(gear);
 
@@ -270,7 +295,7 @@
     trash.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
     trash.addEventListener('click', (e) => {
       e.stopPropagation();
-      removeIndicator(instance.id);
+      act.remove();
     });
     icons.appendChild(trash);
 
@@ -338,6 +363,7 @@
         IM.active.push(inst);
       }
       _renderLegend();
+      _emitChange();
     } catch (e) {
       console.warn('[IndicatorManager] load from config failed:', e);
     }
@@ -358,6 +384,7 @@
     if (window.SupplyDemandZones)         registerType(window.SupplyDemandZones);
     if (window.SpanStructure)             registerType(window.SpanStructure);
     if (window.BreakMarker)               registerType(window.BreakMarker);
+    if (window.ZhongshuIndicator)         registerType(window.ZhongshuIndicator);
 
     // Restore active list from config.
     await _loadFromConfig();
@@ -383,5 +410,7 @@
     toggleCollapse,
     getRegistry,
     getActive,
+    onChange,
+    buildLegendRow: _renderRow,
   };
 })();

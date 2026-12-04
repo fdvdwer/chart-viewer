@@ -591,7 +591,7 @@
     return chart.createIndicator({ name: 'BreakMarker', calcParams: _paramsToCalc(p), extendData: _paramsToExtend(p) }, true, { id: 'candle_pane' });
   }
   function remove(chart, paneId) {
-    try { chart.removeIndicator({ name: 'BreakMarker' }, paneId || 'candle_pane'); } catch (e) { /* ignore */ }
+    try { chart.removeIndicator(paneId || 'candle_pane', 'BreakMarker'); } catch (e) { /* ignore */ }
     _byPane.delete(_paneKey(paneId));
   }
   function applyParams(chart, paneId, params, visible) {

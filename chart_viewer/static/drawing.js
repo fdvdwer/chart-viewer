@@ -39,6 +39,9 @@ const Drawing = {
 
 function trackOverlay(ov) {
   if (!ov || !ov.id) return;
+  // Drawn on a multi-TF pane → promote to a MAIN overlay (see the pane
+  // mirror block). Returns the main id so callers can select / edit it.
+  if (_paneOfHost(Drawing._drawHost)) return _promotePaneOverlay(ov, Drawing._drawHost);
   // Mini-drawn overlays live on the mini chart instance — keep them in a
   // SEPARATE registry so they don't pollute the main chart's registry /
   // persistence / branch filter. branchId = the mini's branch.
@@ -82,6 +85,7 @@ function trackOverlay(ov) {
   // so a bulk restore pays for one pass, not one per overlay).
   scheduleAutoZLevels();
   schedulePersist();
+  return ov.id;
 }
 // Exposed so programmatic drawers can register their
 // overlays as first-class: persisted with the layout, reanchored on TF/replay
@@ -103,6 +107,7 @@ function applyBranchFilter() {
     const eff = (entry.visible !== false) && (entry.branchId === active);
     try { Drawing.chart.overrideOverlay({ id: entry.id, visible: eff }); } catch (e) {}
   }
+  _schedulePaneMirror();   // pane copies follow the same branch scope
 }
 Drawing.applyBranchFilter = applyBranchFilter;
 
@@ -189,9 +194,189 @@ function _chartOf(id) {
       if (e._ovid === id) return (window.MiniChart && window.MiniChart.chart) || Drawing.chart;
     }
   }
+  const own = _paneMirrorOwner(id);
+  if (own) return own.pane.chart;
   return Drawing.chart;
 }
 Drawing._chartOf = _chartOf;
+
+// ===== Multi-timeframe pane mirror (pane_manager.js) =====
+// The MAIN overlayRegistry is the single source of truth for drawings. Every
+// open multi-TF pane shows a mirror copy of each main overlay (pane._drawMirror:
+// mainId → that pane's overlay id), re-synced whenever the registry changes
+// (schedulePersist → _schedulePaneMirror) and whenever a pane gets new bars.
+// The other direction is a promotion: a shape drawn on a pane is re-created on
+// the MAIN chart (trackOverlay, host 'pane:<id>'), and dragging / selecting /
+// deleting a pane copy acts on its main overlay (overlayInteractions resolve
+// the copy via _paneMirrorOwner) — after which the mirror pushes the result
+// back out to every pane.
+
+function _openPanes() {
+  const PM = window.PaneManager;
+  if (!PM || !PM.active || !Array.isArray(PM.panes)) return [];
+  return PM.panes.filter(p => p && p.chart);
+}
+
+/** 'pane:<id>' host → that pane object (null if gone / not a pane host). */
+function _paneOfHost(host) {
+  if (typeof host !== 'string' || host.indexOf('pane:') !== 0) return null;
+  const id = Number(host.slice(5));
+  return _openPanes().find(p => p.id === id) || null;
+}
+
+/** A pane MIRROR overlay id → { pane, mainId }; null for anything else. */
+function _paneMirrorOwner(id) {
+  if (!id) return null;
+  for (const pane of _openPanes()) {
+    if (!pane._drawMirror) continue;
+    for (const [mainId, ovid] of pane._drawMirror) {
+      if (ovid === id) return { pane, mainId };
+    }
+  }
+  return null;
+}
+Drawing._paneMirrorOwner = _paneMirrorOwner;
+
+/** Overlay id → the MAIN overlay id it stands for (a pane copy resolves to
+ *  its main overlay; anything else is returned unchanged). */
+function _mainIdOf(id) {
+  const own = _paneMirrorOwner(id);
+  return own ? own.mainId : id;
+}
+
+/** Overlay points for `chart` from canonical {timestamp, value} points.
+ *  In-range points pass timestamp only (KLineChart derives the index from
+ *  this chart's own bars, and keeps the drawn value — a supplied dataIndex
+ *  can snap it, see the mini delete-undo Y-shift note in the branch skill).
+ *  Points outside this chart's bars (past the last / before the first) get a
+ *  dataIndex extrapolated in this chart's own bar spacing and NO timestamp:
+ *  KLineChart re-derives a point's index from its timestamp with a CLAMPING
+ *  nearest-bar search (at create and again at every drag start, see
+ *  eventPressedOtherMove), so an out-of-range timestamp would pin the point
+ *  to the edge bar — a box beyond the last bar collapsed to zero width the
+ *  moment its copy was dragged. Index-only is also exactly how KLineChart
+ *  itself stores a point drawn past the last bar. */
+function _pointsOnChart(chart, pts) {
+  const data = (chart && chart.getDataList && chart.getDataList()) || [];
+  const n = data.length;
+  const first = n ? data[0] : null;
+  const last = n ? data[n - 1] : null;
+  const stepEnd = n >= 2 ? (data[n - 1].timestamp - data[n - 2].timestamp) : 0;
+  const stepStart = n >= 2 ? (data[1].timestamp - data[0].timestamp) : 0;
+  return (pts || []).map(p => {
+    if (!Number.isFinite(p.timestamp)) return { timestamp: p.timestamp, value: p.value };
+    if (last && stepEnd > 0 && p.timestamp > last.timestamp) {
+      return { dataIndex: n - 1 + Math.round((p.timestamp - last.timestamp) / stepEnd), value: p.value };
+    }
+    if (first && stepStart > 0 && p.timestamp < first.timestamp) {
+      return { dataIndex: Math.round((p.timestamp - first.timestamp) / stepStart), value: p.value };
+    }
+    return { timestamp: p.timestamp, value: p.value };
+  });
+}
+
+/** Canonical {timestamp, value} points of an overlay living on a chart
+ *  whose bars are `bars` (past-end points recover their timestamp from
+ *  their dataIndex). Drops unusable points. */
+function _canonicalPoints(points, bars) {
+  return (points || []).map(p => ({ timestamp: timestampFromPoint(p, bars), value: p && p.value }))
+    .filter(p => Number.isFinite(p.timestamp) && Number.isFinite(p.value));
+}
+
+let _paneMirrorTimer = null;
+function _schedulePaneMirror() {
+  if (_paneMirrorTimer) return;
+  _paneMirrorTimer = setTimeout(() => { _paneMirrorTimer = null; syncPaneOverlays(); }, 60);
+}
+
+/** Reconcile every open pane (or just `onlyPane`) against the main registry:
+ *  create missing copies, update changed ones, drop orphans. Each copy keeps
+ *  a signature so an unchanged overlay is NOT re-overridden — this also runs
+ *  after every replay status update for the complete-bars panes, and a
+ *  per-tick re-override of every drawing is exactly the churn that froze
+ *  replay when the mini once mirrored per tick. */
+function syncPaneOverlays(onlyPane) {
+  if (!Drawing.overlayRegistry) return;
+  const panes = onlyPane ? [onlyPane] : _openPanes();
+  const active = (window.BranchEngine && window.BranchEngine.activeBranchId) || 'main';
+  const mainBars = (window.App && window.App.currentBars) || [];
+  for (const pane of panes) {
+    const chart = pane && pane.chart;
+    if (!chart) continue;
+    const data = (chart.getDataList && chart.getDataList()) || [];
+    if (!data.length) continue;                    // no bars yet — re-run on load
+    const firstTs = data[0].timestamp;
+    const lastTs = data[data.length - 1].timestamp;
+    const mirror = pane._drawMirror || (pane._drawMirror = new Map());
+    const sigs = pane._drawMirrorSig || (pane._drawMirrorSig = new Map());
+    const seen = new Set();
+    for (const e of Drawing.overlayRegistry.values()) {
+      if (!e || !e.id || e.id === Drawing.drawingId) continue;   // skip in-progress
+      const pts = _canonicalPoints(e.points, mainBars);
+      if (pts.length < 2) continue;
+      seen.add(e.id);
+      const visible = e.visible !== false && (!e.branchId || e.branchId === active);
+      // Out-of-range points are placed by extrapolation, so they depend on
+      // this pane's first/last bar; in-range ones KLineChart re-indexes itself.
+      const outOfRange = pts.some(p => p.timestamp > lastTs || p.timestamp < firstTs);
+      const sig = JSON.stringify([e.name, pts, visible, !!e.lock, e.styles || null,
+        e.extendData || null, Number.isFinite(e.zLevel) ? e.zLevel : null,
+        outOfRange ? [firstTs, lastTs] : 0]);
+      const ovid = mirror.get(e.id);
+      const live = ovid && chart.getOverlayById ? chart.getOverlayById(ovid) : null;
+      if (live && live.name === e.name && sigs.get(e.id) === sig) continue;
+      const spec = { points: _pointsOnChart(chart, pts), visible, lock: !!e.lock };
+      if (e.styles)     spec.styles     = e.styles;
+      if (e.extendData) spec.extendData = e.extendData;
+      if (Number.isFinite(e.zLevel)) spec.zLevel = e.zLevel;
+      if (live && live.name === e.name) {
+        try { chart.overrideOverlay({ id: ovid, ...spec }); } catch (err) {}
+      } else {
+        if (ovid) { try { chart.removeOverlay({ id: ovid }); } catch (err) {} }
+        let newId = null;
+        try { newId = chart.createOverlay({ name: e.name, ...spec }); } catch (err) {}
+        if (typeof newId === 'string') mirror.set(e.id, newId); else mirror.delete(e.id);
+      }
+      sigs.set(e.id, sig);
+    }
+    for (const [mainId, ovid] of Array.from(mirror)) {
+      if (seen.has(mainId)) continue;
+      try { chart.removeOverlay({ id: ovid }); } catch (err) {}
+      mirror.delete(mainId);
+      sigs.delete(mainId);
+    }
+  }
+}
+Drawing.syncPaneOverlays = syncPaneOverlays;
+
+/** A shape just finished on a pane (trackOverlay with host 'pane:<id>'):
+ *  re-create it on the MAIN chart at the same timestamps/prices, register
+ *  it there, and drop the pane's own copy — the mirror then draws it on
+ *  every pane, the source one included. Returns the new main overlay id.
+ *  The pane's precise timestamps go into the registry as-is, so a shape
+ *  drawn on a finer pane (1m) keeps its minute when mirrored back to it
+ *  even though the coarser main chart (15m) displays it on its own bar. */
+function _promotePaneOverlay(ov, host) {
+  const pane = _paneOfHost(host);
+  const paneChart = pane && pane.chart;
+  const paneBars = (paneChart && paneChart.getDataList && paneChart.getDataList()) || [];
+  const pts = _canonicalPoints(ov.points, paneBars);
+  if (paneChart) { try { paneChart.removeOverlay({ id: ov.id }); } catch (e) {} }
+  if (!Drawing.chart || pts.length < 2) return null;
+  const spec = { name: ov.name, points: _pointsOnChart(Drawing.chart, pts) };
+  if (ov.styles)     spec.styles     = ov.styles;
+  if (ov.extendData) spec.extendData = ov.extendData;
+  if (ov.lock)       spec.lock       = true;
+  let newId = null;
+  try { newId = Drawing.chart.createOverlay(spec); } catch (e) {}
+  if (typeof newId !== 'string') return null;
+  const prevHost = Drawing._drawHost;
+  Drawing._drawHost = 'main';
+  trackOverlay({ id: newId, name: ov.name, points: pts, styles: ov.styles,
+    extendData: ov.extendData, visible: true, lock: !!ov.lock });
+  Drawing._drawHost = prevHost;
+  return newId;
+}
 
 function untrackOverlay(id) {
   if (id) {
@@ -232,12 +417,16 @@ function storageKey(symbol, layoutId) {
 // Build the array of serializable overlay entries from the in-memory registry.
 function _snapshotOverlays() {
   const items = [];
+  // A point drawn past the last bar carries only a dataIndex (no timestamp);
+  // recover its time from the bars instead of dropping it — otherwise a shape
+  // reaching into the empty right-hand area was silently never saved.
+  const mainBars = (window.App && window.App.currentBars) || [];
   for (const e of Drawing.overlayRegistry.values()) {
     if (!e || !e.id) continue;
     if (e.id === Drawing.drawingId) continue;          // skip in-progress
     if (!e.points || e.points.length < 2) continue;
     const pts = e.points.map(p => ({
-      timestamp: Number.isFinite(p.timestamp) ? p.timestamp : null,
+      timestamp: timestampFromPoint(p, mainBars),
       value: p.value,
     })).filter(p => Number.isFinite(p.timestamp) && Number.isFinite(p.value));
     if (pts.length < 2) continue;
@@ -273,6 +462,9 @@ function _snapshotOverlays() {
 
 let _persistTimer = null;
 function schedulePersist() {
+  // Every registry mutation lands here — the multi-TF pane mirror re-syncs
+  // off the same beat (its own short debounce; no-op without open panes).
+  _schedulePaneMirror();
   // Debounce — many events fire in quick succession (drag, applyLive sliders).
   if (_persistTimer) return;
   _persistTimer = setTimeout(() => { _persistTimer = null; persistOverlays(); }, 250);
@@ -325,7 +517,9 @@ function _hydrateOverlays(items) {
     const branchId = item.branchId || null;
     const active = (window.BranchEngine && window.BranchEngine.activeBranchId) || 'main';
     const branchVisible = !branchId || branchId === active;
-    const opts = { name: item.name, points };
+    // The chart gets past-the-last-bar points as index-only (see
+    // _chartSidePoints); the registry keeps the timestamps.
+    const opts = { name: item.name, points: _chartSidePoints(points, bars) };
     if (item.styles)     opts.styles     = item.styles;
     if (item.extendData) opts.extendData = item.extendData;
     if (item.lock)       opts.lock       = true;
@@ -604,26 +798,41 @@ function _repaintOverlayOnItsChart(id) {
 
 // ===== Shared interaction handlers for selectable overlays =====
 // (path_snap = drawing template, NOT included; right-click on it finalizes path)
+// A multi-TF pane copy is never the selection itself: selecting it selects
+// its MAIN overlay (so Delete / context menu / settings / lock all act on the
+// main one and the mirror carries the result back to every pane). The copy's
+// own id is remembered only to repaint its selection handles on that pane.
+function _selectionTarget(ov) {
+  const own = ov && _paneMirrorOwner(ov.id);
+  if (!own) return ov;
+  return (Drawing.chart && Drawing.chart.getOverlayById && Drawing.chart.getOverlayById(own.mainId))
+    || Drawing.overlayRegistry.get(own.mainId) || ov;
+}
+
 const overlayInteractions = {
   onSelected: (event) => {
     if (event && event.overlay) {
-      Drawing.selectedOverlay = event.overlay;
+      Drawing.selectedOverlay = _selectionTarget(event.overlay);
+      Drawing._selectedPaneCopyId = _paneMirrorOwner(event.overlay.id) ? event.overlay.id : null;
       _repaintOverlayOnItsChart(event.overlay.id);
-      markSelectedTreeRow(event.overlay.id);   // canvas click → highlight tree row
+      markSelectedTreeRow(_mainIdOf(event.overlay.id));   // canvas click → highlight tree row
     }
     return true;
   },
   onDeselected: () => {
     const prev = Drawing.selectedOverlay;
+    const prevCopy = Drawing._selectedPaneCopyId;
     Drawing.selectedOverlay = null;
+    Drawing._selectedPaneCopyId = null;
     if (prev && prev.id) _repaintOverlayOnItsChart(prev.id);
+    if (prevCopy) _repaintOverlayOnItsChart(prevCopy);
     markSelectedTreeRow(null);                  // clear tree-row highlight
     return true;
   },
   onRightClick: (event) => {
     if (event && event.overlay) {
-      Drawing.selectedOverlay = event.overlay;
-      markSelectedTreeRow(event.overlay.id);
+      Drawing.selectedOverlay = _selectionTarget(event.overlay);
+      markSelectedTreeRow(_mainIdOf(event.overlay.id));
     }
     showContextMenu(Drawing.lastMousePage.pageX, Drawing.lastMousePage.pageY);
     return true; // tell KLineChart we handled it
@@ -639,7 +848,7 @@ const overlayInteractions = {
       // nothing underneath can be hovered or clicked again.
       cancelHoverZBump(event.overlay);
       _hoveredOverlayId = event.overlay.id;
-      setObjectTreeHover(event.overlay.id, true);
+      setObjectTreeHover(_mainIdOf(event.overlay.id), true);
       // Trigger a redraw so trendline placeholder can appear on hover. Route to
       // the overlay's own chart so a mini trendline redraws on the mini.
       if (event.overlay.name === 'trendline_snap' && Drawing.chart) {
@@ -657,7 +866,7 @@ const overlayInteractions = {
   onMouseLeave: (event) => {
     if (event && event.overlay) {
       if (_hoveredOverlayId === event.overlay.id) _hoveredOverlayId = null;
-      setObjectTreeHover(event.overlay.id, false);
+      setObjectTreeHover(_mainIdOf(event.overlay.id), false);
       // KLineChart bumped this overlay to zLevel MAX_SAFE_INTEGER on enter and
       // never puts it back — without this, whatever you last hovered stays on
       // top forever and swallows clicks (see the Z-ORDER block).
@@ -700,6 +909,14 @@ const overlayInteractions = {
     // value); the main registry never has its id, so the old code silently
     // dropped drag edits on mini overlays (undo/persist saw stale shape).
     const ov = event && event.overlay;
+    // A multi-TF pane copy was dragged → move its MAIN overlay to the same
+    // timestamps/prices; the mirror then re-syncs every pane from it.
+    const own = ov && ov.id && Array.isArray(ov.points) ? _paneMirrorOwner(ov.id) : null;
+    if (own) {
+      _overlayDragBefore = null;
+      _applyPaneCopyDrag(own, ov.points);
+      return false;
+    }
     if (ov && ov.id && Array.isArray(ov.points)) {
       const opChart = _chartOf(ov.id);
       const isMini = opChart !== Drawing.chart;
@@ -742,6 +959,29 @@ const overlayInteractions = {
 // the overlayInteractions object because it's a module-private state
 // used for undo bookkeeping, not a KLineChart hook.
 let _overlayDragBefore = null;
+
+/** Apply a drag that ended on a multi-TF pane copy to its main overlay
+ *  (points re-expressed as the pane's timestamps/prices), with one undo
+ *  step. Both undo and redo go through schedulePersist, so the pane
+ *  copies follow along. */
+function _applyPaneCopyDrag(own, panePoints) {
+  _overlayDrag = false;
+  setGlobalCursor('');
+  const entry = Drawing.overlayRegistry.get(own.mainId);
+  const paneBars = (own.pane.chart && own.pane.chart.getDataList && own.pane.chart.getDataList()) || [];
+  const after = _canonicalPoints(panePoints, paneBars);
+  if (!entry || !Drawing.chart || after.length < 2) { schedulePersist(); return; }
+  const before = _canonicalPoints(entry.points, (window.App && window.App.currentBars) || []);
+  const id = own.mainId;
+  const apply = (pts) => {
+    try { Drawing.chart.overrideOverlay({ id, points: _pointsOnChart(Drawing.chart, pts) }); } catch (e) {}
+    const e = Drawing.overlayRegistry.get(id);
+    if (e) e.points = pts.map(p => ({ ...p }));
+    schedulePersist();
+  };
+  apply(after);
+  pushUndo({ label: 'Move overlay', undo: () => apply(before), redo: () => apply(after) });
+}
 
 // Highlight the Object Tree row that matches the hovered overlay.
 function setObjectTreeHover(id, on) {
@@ -3504,9 +3744,8 @@ function finalizeInProgressPath() {
   // _handleDrawMousedown (null → main). Lets right-click / dblclick / Esc
   // finalize a path drawn on the mini onto the mini, not the main chart.
   const host = Drawing._pathHost || 'main';
-  const isMini = host === 'mini';
-  const chart = isMini ? (window.MiniChart && window.MiniChart.chart) : Drawing.chart;
-  const id = isMini ? Drawing._miniDrawId : Drawing.drawingId;
+  const chart = _hostChart(host);
+  const id = _hostDrawId(host);
   if (!chart || !id) return;
   let pts = (Drawing.drawingPoints || []).filter(p => p && Number.isFinite(p.value));
 
@@ -3519,7 +3758,7 @@ function finalizeInProgressPath() {
 
   // Always remove the in-progress overlay from KLineChart (resets its drawing state)
   try { chart.removeOverlay({ id }); } catch (e) { /* ignore */ }
-  if (isMini) Drawing._miniDrawId = null; else Drawing.drawingId = null;
+  _setHostDrawId(host, null);
   Drawing.drawingPoints = [];
 
   // Re-create as a completed static overlay (path_done has totalStep:1 → never re-enters draw mode)
@@ -3540,10 +3779,10 @@ function finalizeInProgressPath() {
     }
     const newId = chart.createOverlay(opts);
     if (typeof newId === 'string') {
-      // Route trackOverlay to the right registry (main vs _miniRegistry).
-      if (isMini) Drawing._drawHost = 'mini';
+      // Route trackOverlay by host (main / _miniRegistry / pane → promoted).
+      Drawing._drawHost = host;
       trackOverlay({ id: newId, name: 'path_done', points: pts, styles: opts.styles, extendData: opts.extendData });
-      if (isMini) Drawing._drawHost = 'main';
+      Drawing._drawHost = 'main';
     }
   }
   _continuePathStyles = null;
@@ -3864,13 +4103,54 @@ Drawing.setDrawTarget = setDrawTarget;
 // the other chart's still-pending draw so only one overlay is created.
 function _cancelDrawOnOtherChart(finishedHost) {
   const miniChart = window.MiniChart && window.MiniChart.chart;
-  if (finishedHost === 'main') {
+  if (finishedHost !== 'mini') {
     if (Drawing._miniDrawId && miniChart) { try { miniChart.removeOverlay({ id: Drawing._miniDrawId }); } catch (e) {} }
-  } else {
+  }
+  if (finishedHost !== 'main') {
     if (Drawing._mainDrawId && Drawing.chart) { try { Drawing.chart.removeOverlay({ id: Drawing._mainDrawId }); } catch (e) {} }
   }
+  _dropArmedPaneDraws(finishedHost);
   Drawing._mainDrawId = null;
   Drawing._miniDrawId = null;
+}
+
+// Draw-target hosts: 'main' (#chart), 'mini' (#mini-chart) and one
+// 'pane:<id>' per multi-TF pane (#pane-chart-<id>). The point-placement
+// takeover, right-click finish/cancel and path finalize all resolve their
+// chart + in-progress overlay id through these, so drawing behaves the same
+// on every chart. A pane's in-progress id lives in Drawing._paneDrawIds.
+function _hostOfEl(el) {
+  if (!el) return 'main';
+  if (el.id === 'mini-chart') return 'mini';
+  const m = /^pane-chart-(\d+)$/.exec(el.id || '');
+  return m ? 'pane:' + m[1] : 'main';
+}
+function _hostChart(host) {
+  if (host === 'mini') return (window.MiniChart && window.MiniChart.chart) || null;
+  const pane = _paneOfHost(host);
+  if (pane) return pane.chart;
+  return host === 'main' ? Drawing.chart : null;
+}
+function _hostDrawId(host) {
+  if (host === 'mini') return Drawing._miniDrawId;
+  if (_paneOfHost(host)) return (Drawing._paneDrawIds || {})[host] || null;
+  return Drawing.drawingId;
+}
+function _setHostDrawId(host, id) {
+  if (host === 'mini') Drawing._miniDrawId = id;
+  else if (_paneOfHost(host)) (Drawing._paneDrawIds || (Drawing._paneDrawIds = {}))[host] = id;
+  else Drawing.drawingId = id;
+}
+/** Remove every pane's still-armed in-progress overlay (except the one on
+ *  `keepHost`, if given) — setTool arms one per pane. */
+function _dropArmedPaneDraws(keepHost) {
+  const ids = Drawing._paneDrawIds || {};
+  for (const host of Object.keys(ids)) {
+    if (host === keepHost) continue;
+    const pane = _paneOfHost(host);
+    if (pane && ids[host]) { try { pane.chart.removeOverlay({ id: ids[host] }); } catch (e) {} }
+    delete ids[host];
+  }
 }
 
 // ===== Text box tool — single-click placement =====
@@ -3912,7 +4192,10 @@ function _placeTextBoxAt(chart, host, mx, my) {
   catch (e) { Drawing._drawHost = 'main'; return; }
   if (typeof id !== 'string') { Drawing._drawHost = 'main'; return; }
   const live = chart.getOverlayById(id);
-  if (live) trackOverlay(live);
+  // A pane-placed box is promoted to the main chart — continue with THAT id.
+  const tracked = live ? trackOverlay(live) : null;
+  const promoted = host !== 'main' && host !== 'mini' && typeof tracked === 'string';
+  if (promoted) { id = tracked; chart = Drawing.chart; }
   Drawing._drawHost = 'main';
   applyAutoZLevels();
   refreshObjectTree();
@@ -3932,6 +4215,10 @@ function _installTextBoxPlacement() {
   const mc = window.MiniChart && window.MiniChart.chart;
   const miniEl = document.getElementById('mini-chart');
   if (mc && miniEl && window.MiniChart.el && !window.MiniChart.el.hidden) targets.push({ el: miniEl, chart: mc, host: 'mini' });
+  for (const pane of _openPanes()) {
+    const el = document.getElementById(pane.containerId);
+    if (el) targets.push({ el, chart: pane.chart, host: 'pane:' + pane.id });
+  }
   const handlers = [];
   for (const tgt of targets) {
     const onClick = (e) => {
@@ -3949,6 +4236,7 @@ function _installTextBoxPlacement() {
 
 function setTool(tool) {
   _cancelTextPlacement();
+  _dropArmedPaneDraws();    // any pane draw armed by the previous tool
   Drawing.activeTool = tool;
   if (Drawing._updateSnapIndicator) Drawing._updateSnapIndicator();
 
@@ -3976,6 +4264,7 @@ function setTool(tool) {
     _dis(Drawing.chart);
     const _mc = window.MiniChart && window.MiniChart.chart;
     if (_mc && window.MiniChart.el && !window.MiniChart.el.hidden) _dis(_mc);
+    for (const pane of _openPanes()) _dis(pane.chart);
   }
 
   const quickbar = document.getElementById('tool-quickbar');
@@ -4022,19 +4311,26 @@ function setTool(tool) {
     // whichever they click into; whichever finishes gets tracked to its
     // host's registry, and the other chart's pending draw is cancelled.
     const makeOpts = (host, hostChart) => {
+      const isPane = !!_paneOfHost(host);
       const o = {
         name: overlayName,
         onDrawStart: (event) => {
           const ov = event && (event.overlay || event);
           if (ov && ov.id) {
-            Drawing.drawingId = ov.id;
-            if (host === 'mini') Drawing._miniDrawId = ov.id; else Drawing._mainDrawId = ov.id;
+            // A pane's in-progress id stays in its own slot (_paneDrawIds) —
+            // Drawing.drawingId is the main/mini one, which the main
+            // chart's takeover and the persistence skip read.
+            if (isPane) _setHostDrawId(host, ov.id);
+            else {
+              Drawing.drawingId = ov.id;
+              if (host === 'mini') Drawing._miniDrawId = ov.id; else Drawing._mainDrawId = ov.id;
+            }
           }
           if (ov && ov.points) Drawing.drawingPoints = ov.points.slice();
         },
         onDrawing: (event) => {
           const ov = event && (event.overlay || event);
-          if (ov && ov.id) Drawing.drawingId = ov.id;
+          if (ov && ov.id && !isPane) Drawing.drawingId = ov.id;
           if (ov && ov.points) Drawing.drawingPoints = ov.points.slice();
         },
         onDrawEnd: (event) => {
@@ -4064,7 +4360,8 @@ function setTool(tool) {
             setTool('cross');
             // A freshly drawn rectangle would otherwise sit above everything
             // already inside it (topmost-first hit test) — re-rank by area.
-            if (host === 'main') { try { applyAutoZLevels(); } catch (e) {} }
+            // (a pane-drawn shape was promoted to the main chart too)
+            if (host !== 'mini') { try { applyAutoZLevels(); } catch (e) {} }
             refreshObjectTree();
           }, 50);
         },
@@ -4090,6 +4387,14 @@ function setTool(tool) {
     const miniChart = window.MiniChart && window.MiniChart.chart;
     if (miniChart && window.MiniChart.el && !window.MiniChart.el.hidden) {
       miniChart.createOverlay(makeOpts('mini', miniChart));
+    }
+    // …and on every open multi-TF pane. A shape finished there is promoted
+    // to the main chart (trackOverlay) and mirrored back to all panes.
+    for (const pane of _openPanes()) {
+      const host = 'pane:' + pane.id;
+      let pid = null;
+      try { pid = pane.chart.createOverlay(makeOpts(host, pane.chart)); } catch (e) {}
+      if (typeof pid === 'string') _setHostDrawId(host, pid);
     }
   }
 }
@@ -4357,10 +4662,9 @@ function init(chart) {
     const tool = Drawing.activeTool;
     if (!(tool in DRAW_TOOL_FINISH_POINTS)) return;
     if (e.button !== 0) return;
-    const isMini = !!(containerEl && containerEl.id === 'mini-chart');
-    const chart = isMini ? (window.MiniChart && window.MiniChart.chart) : Drawing.chart;
-    const host = isMini ? 'mini' : 'main';
-    const drawingId = isMini ? Drawing._miniDrawId : Drawing.drawingId;
+    const host = _hostOfEl(containerEl);
+    const chart = _hostChart(host);
+    const drawingId = _hostDrawId(host);
     if (!chart || !drawingId) return;
     // Remember which chart the path is being drawn on so its finalize
     // (right-click / dblclick / Esc, all of which call finalizeInProgressPath)
@@ -4385,9 +4689,9 @@ function init(chart) {
     // Apply snap modifiers the same way KLineChart's applySnap would. Snap bars
     // come from the chart being drawn on (the mini has its own bar window).
     const ss = window.SnapState;
-    const bars = isMini
-      ? (chart.getDataList ? chart.getDataList() : [])
-      : (window.App && window.App.currentBars);
+    const bars = host === 'main'
+      ? (window.App && window.App.currentBars)
+      : (chart.getDataList ? chart.getDataList() : []);
     const committedSoFar = Drawing.drawingPoints.slice();
     if (committedSoFar.length > 0) committedSoFar.pop();    // drop preview
     if (ss && ss.ctrlHeld && bars && bars.length) {
@@ -4449,7 +4753,8 @@ function init(chart) {
       // points present.
       try { chart.removeOverlay({ id: drawingId }); } catch (err) { /* ignore */ }
       untrackOverlay(drawingId);
-      Drawing.drawingId = null;
+      _setHostDrawId(host, null);
+      if (host !== 'main') Drawing.drawingId = null;
       Drawing.drawingPoints = [];
 
       const opts = { name: overlayName, points: newPts };
@@ -4458,7 +4763,7 @@ function init(chart) {
       let newId;
       try { newId = chart.createOverlay(opts); } catch (err) { /* ignore */ }
       if (typeof newId === 'string') {
-        // Route trackOverlay to the right registry (main vs _miniRegistry).
+        // Route trackOverlay by host (main / _miniRegistry / pane → promoted).
         Drawing._drawHost = host;
         trackOverlay({
           id: newId, name: overlayName, points: newPts,
@@ -4505,7 +4810,7 @@ function init(chart) {
   // mid-draw cancel drops the in-progress overlay on the RIGHT chart.
   const blockRightDown = (e, containerEl) => {
     if (e.button !== 2) return;
-    const isMini = !!(containerEl && containerEl.id === 'mini-chart');
+    const host = _hostOfEl(containerEl);
     if (Drawing.activeTool === 'path') {
       e.preventDefault();
       e.stopPropagation();
@@ -4516,15 +4821,15 @@ function init(chart) {
       return;
     }
     // Any other drawing tool currently mid-draw → cancel.
-    const id = isMini ? Drawing._miniDrawId : Drawing.drawingId;
+    const id = _hostDrawId(host);
     if (Drawing.activeTool !== 'cross' && id) {
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
-      const chart = isMini ? (window.MiniChart && window.MiniChart.chart) : Drawing.chart;
+      const chart = _hostChart(host);
       try { chart.removeOverlay({ id }); } catch (err) {}
       try { untrackOverlay(id); } catch (err) {}
-      if (isMini) Drawing._miniDrawId = null; else Drawing.drawingId = null;
+      _setHostDrawId(host, null);
       Drawing.drawingPoints = [];
       setTool('cross');
       _suppressNextContextMenu = true;
@@ -4544,6 +4849,26 @@ function init(chart) {
       if (_suppressNextContextMenu) _suppressNextContextMenu = false;
     }, true);
   }
+  // Multi-TF pane containers (#pane-chart-<id>) are created on demand, after
+  // init — pane_manager.js hands each one over here so it gets the same
+  // drawing handlers as the mini: point-placement takeover, right-click
+  // finish/cancel (+ OS-menu swallow), and dblclick path finish. Panes that
+  // were built before init ran are queued on Drawing._pendingDrawContainers.
+  Drawing.attachDrawContainer = (el) => {
+    if (!el || el._drawHandlersAttached) return;
+    el._drawHandlersAttached = true;
+    el.addEventListener('mousedown', (e) => _handleDrawMousedown(e, el), true);
+    el.addEventListener('pointerdown', (e) => blockRightDown(e, el), true);
+    el.addEventListener('mousedown', (e) => blockRightDown(e, el), true);
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (_suppressNextContextMenu) _suppressNextContextMenu = false;
+    }, true);
+    _installPathClickHandlers(el);
+  };
+  (Drawing._pendingDrawContainers || []).forEach(Drawing.attachDrawContainer);
+  Drawing._pendingDrawContainers = null;
   chartEl.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -5829,6 +6154,9 @@ function _fullOverlaySnapshot(ov) {
   let branchId = null, miniEntry = null;
   if (onMini && Drawing._miniRegistry) {
     for (const e of Drawing._miniRegistry.values()) { if (e._ovid === ov.id) { branchId = e.branchId; miniEntry = e; break; } }
+  } else {
+    const mainEntry = Drawing.overlayRegistry.get(ov.id);
+    if (mainEntry) branchId = mainEntry.branchId || null;
   }
   // For a mini overlay use the registry's canonical timestamp+value points —
   // the chart overlay's dataIndex is relative to the MINI's bars, so reading
@@ -5918,7 +6246,12 @@ function _recreateFromSnapshot(snap) {
     styles: snap.styles || undefined,
     extendData: snap.extendData || undefined,
     lock: !!snap.lock, visible: snap.visible !== false,
+    // Back into the branch it was drawn on (null = global, as before).
+    branchId: snap.branchId || null,
   });
+  // Persist the restored overlay (an undone delete used to be lost on
+  // reload) — this also re-mirrors it onto the multi-TF panes.
+  schedulePersist();
   return newId;
 }
 
@@ -6999,7 +7332,7 @@ Drawing.scheduleAutoZLevels = scheduleAutoZLevels;
  *  window and avoid a second render pass. */
 function cancelHoverZBump(overlay) {
   if (!overlay || typeof overlay.setZLevel !== 'function') return;
-  const entry = Drawing.overlayRegistry.get(overlay.id);
+  const entry = Drawing.overlayRegistry.get(_mainIdOf(overlay.id));   // pane copy → its main
   const z = entry && Number.isFinite(entry.zLevel) ? entry.zLevel : null;
   if (z == null) return;
   if (overlay.zLevel !== z) overlay.setZLevel(z);
@@ -7010,7 +7343,7 @@ Drawing.cancelHoverZBump = cancelHoverZBump;
  *  on top". Belt-and-braces for paths that skip onMouseEnter. */
 function restoreZLevelAfterHover(id) {
   if (!id) return;
-  const entry = Drawing.overlayRegistry.get(id);
+  const entry = Drawing.overlayRegistry.get(_mainIdOf(id));   // pane copy → its main
   if (!entry || !Number.isFinite(entry.zLevel)) return;
   try { _chartOf(id).overrideOverlay({ id, zLevel: entry.zLevel }); } catch (e) {}
 }
@@ -8625,10 +8958,14 @@ Drawing.refreshObjectTree = refreshObjectTree;
  *  _recreateFromSnapshot (delete undo). Initial draw and live drag don't
  *  need the strip — KLineChart owns those points the whole time. */
 function _pointsForChart(points) {
-  return (points || []).map(p => ({
-    timestamp: p.timestamp,
+  // Points outside the main chart's bars come back index-only (see
+  // _pointsOnChart — a timestamp there gets clamped to the edge bar), and a
+  // point that only had a dataIndex recovers its timestamp first.
+  const bars = (window.App && window.App.currentBars) || [];
+  return _pointsOnChart(Drawing.chart, (points || []).map(p => ({
+    timestamp: timestampFromPoint(p, bars),
     value: p.value,
-  }));
+  })));
 }
 
 /** Inverse of findDataIndexByTimestamp — recover a timestamp from a
@@ -8707,10 +9044,25 @@ function reanchorOverlaysWithDataIndex(bars) {
       return out;
     });
     try {
-      Drawing.chart.overrideOverlay({ id, points: newPoints });
+      Drawing.chart.overrideOverlay({ id, points: _chartSidePoints(newPoints, bars) });
     } catch (e) { /* ignore */ }
     entry.points = newPoints;
   }
+}
+
+/** Main-chart copies of {timestamp, value, dataIndex} points: a point past
+ *  the last bar drops its timestamp and keeps only the extrapolated index.
+ *  KLineChart re-derives an index from any timestamp with a clamping
+ *  nearest-bar search when a drag starts (eventPressedOtherMove), which
+ *  pinned such a point to the last bar — a reloaded box reaching into the
+ *  empty right-hand area collapsed the first time it was dragged. Callers
+ *  keep the full points (timestamp included) in the registry. */
+function _chartSidePoints(points, bars) {
+  const last = bars && bars.length ? bars[bars.length - 1].timestamp : null;
+  return (points || []).map(p => (last != null && Number.isFinite(p.timestamp) && p.timestamp > last
+    && Number.isFinite(p.dataIndex))
+    ? { dataIndex: p.dataIndex, value: p.value }
+    : p);
 }
 
 Drawing.reanchorOverlaysWithDataIndex = reanchorOverlaysWithDataIndex;
