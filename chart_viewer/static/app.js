@@ -348,14 +348,14 @@ function initPagination() {
   App.chart.loadMore(async (earliestTs) => {
     if (App.loadingMore || App.noMoreData) return;
     // Replay owns the main chart's data (Replay.displayBars, mutated in
-    // place every tick — replay.js _redrawTickInPlace). KLineChart's
-    // prepend builds a NEW array (`data.concat(dataList)`, even for an
-    // empty "no more" signal), so loading here detached the chart from
-    // that array: the replay kept advancing while the main chart froze at
-    // the moment the user panned left. Leave the callback unanswered —
-    // KLineChart just stops asking until the next applyNewData (replay
-    // exit) resets its loading flag.
-    if (window.Replay && window.Replay.active) return;
+    // place every tick). KLineChart's prepend builds a NEW array, which
+    // used to detach the chart from that array (replay advanced, main
+    // chart froze). Replay.prependOlderBars handles it: prepends to
+    // baseBars, adopts the chart's new array, shifts cursor indices.
+    if (window.Replay && window.Replay.active) {
+      if (window.Replay.prependOlderBars) window.Replay.prependOlderBars();
+      return;
+    }
     App.loadingMore = true;
     try {
       const older = await fetchOHLCV(App.currentTF, {

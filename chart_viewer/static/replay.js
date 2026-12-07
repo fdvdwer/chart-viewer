@@ -2566,6 +2566,56 @@ async function _loadHistoryWindowAround(ts) {
   return Math.max(0, context.length - 1);   // cursor = bar at/just before ts (0 at the very start)
 }
 
+// Lazy-load OLDER history while replaying (user pans left past baseBars[0]).
+// Called from app.js's KLineChart loadMore callback. The trap this solves:
+// applyMoreData builds a NEW array (`older.concat(dataList)`), so the chart
+// stops holding Replay.displayBars — ticks mutate a detached array (main chart
+// froze), and the applyNewData fallback re-binds the OLD array (older bars
+// vanish again). So after the prepend we ADOPT the chart's new array as
+// displayBars, prepend the same bars to baseBars, and shift every
+// displayBars-relative index (cursorBarIdx, tickHistory) by the count.
+let _prependInFlight = false;
+async function prependOlderBars() {
+  const chart = Replay.chart;
+  if (!Replay.active || Replay.picking || _prependInFlight || !chart) return;
+  const first = Replay.baseBars && Replay.baseBars[0];
+  if (!first) { try { chart.applyMoreData([], false); } catch (e) {} return; }
+  _prependInFlight = true;
+  const reqBase = Replay.baseBars;   // bail if a TF switch / re-pick swaps it meanwhile
+  try {
+    const PAGE = 2000;
+    let older = await _fetchBarsWindow(window.App && window.App.currentTF,
+      { before: String(first.timestamp), limit: String(PAGE) });
+    older = (Array.isArray(older) ? older : []).filter(b => b.timestamp < first.timestamp);
+    if (!Replay.active || Replay.baseBars !== reqBase) return;
+    if (!older.length) { chart.applyMoreData([], false); return; }
+    const n = older.length;
+    chart.applyMoreData(older, n >= PAGE);
+    const dl = chart.getDataList && chart.getDataList();
+    // Adopt the chart's new array only if it really is older + our bars.
+    if (dl && dl.length === Replay.displayBars.length + n && dl[n] === Replay.displayBars[0]) {
+      Replay.displayBars = dl;
+    } else {
+      Replay.displayBars = older.concat(Replay.displayBars);
+      chart.applyNewData(Replay.displayBars, n >= PAGE);
+    }
+    Replay.baseBars = older.concat(Replay.baseBars);
+    Replay.cursorBarIdx += n;
+    for (const h of Replay.tickHistory || []) {
+      if (Number.isFinite(h.cursorBarIdx)) h.cursorBarIdx += n;
+    }
+    if (window.Drawing && window.Drawing.reanchorOverlaysWithDataIndex) {
+      window.Drawing.reanchorOverlaysWithDataIndex(Replay.baseBars);
+    }
+    _refreshMini();
+  } catch (e) {
+    console.error('[replay prepend]', e);
+  } finally {
+    _prependInFlight = false;
+  }
+}
+Replay.prependOlderBars = prependOlderBars;
+
 /** Jump the replay cursor to a RANDOM bar — the "隨機K線" training start, where
  *  you don't get to pick (and can't bias by eyeballing the setup). Picks a
  *  random point across the FULL available history (not just the lazy-loaded
