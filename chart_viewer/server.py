@@ -437,6 +437,35 @@ def api_ohlcv(
         raise HTTPException(500, str(e))
 
 
+@app.get("/api/tick_coverage")
+def api_tick_coverage(symbol: str | None = Query(None)):
+    """Trading days with a tick file (market_data/ticks/<SYMBOL>/<day>.csv)."""
+    try:
+        return data_service.tick_coverage(symbol)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/replay_stream")
+def api_replay_stream(
+    symbol: str | None = Query(None),
+    start: int = Query(..., description="Inclusive start, chart-time ms"),
+    end: int | None = Query(None, description="Inclusive end, chart-time ms"),
+    max_items: int = Query(150000),
+    compact: int = Query(1),
+):
+    """Tick replay driver: ticks where a tick file exists, 1-min bars
+    elsewhere (tick-replay-spec §4). Columnar JSON, returned through
+    JSONResponse directly — FastAPI's encoder walks every list element and
+    is far too slow for 10^5-item arrays."""
+    from fastapi.responses import JSONResponse
+    try:
+        data = data_service.replay_stream(symbol, start, end, max_items, bool(compact))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    return JSONResponse(data)
+
+
 # --- Layouts ----------------------------------------------------------
 @app.get('/api/layouts')
 def api_layouts_list():

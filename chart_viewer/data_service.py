@@ -546,6 +546,135 @@ def _seconds_frame(sym: str, df1: pd.DataFrame, secs: int, *, start=None,
     return out
 
 
+def tick_coverage(symbol: str | None = None) -> list[dict]:
+    """Trading days that have a tick file, with their chart-time span."""
+    import tick_service
+    sym = _resolve_symbol(symbol)
+    return [{'day': d.isoformat(), 'start': a, 'end': b}
+            for d, a, b in tick_service.coverage(_data_dir, sym)]
+
+
+def replay_stream(symbol: str | None, start_ms: int, end_ms: int | None = None,
+                  max_items: int = 150000, compact: bool = True) -> dict:
+    """Replay driver stream (tick-replay-spec §4): every tick on trading days
+    that have a tick file, the 1-min bar everywhere else, merged in time
+    order from `start_ms` (inclusive) to `end_ms` (inclusive).
+
+    Columnar to keep the payload small — the client expands it:
+        {ts:[..], o:[..], h:[..], l:[..], c:[..], v:[..], k:[..],
+         segments:[{start,end,src}], truncated_at: ms|None}
+    k: 0 = tick (o=h=l=c=price), 1 = 1-min fallback bar.
+    A segment's `end` is exclusive.
+
+    Truncation never splits a run of items sharing one timestamp, so the
+    next request can simply start at `truncated_at` (inclusive).
+    """
+    import tick_service
+    sym = _resolve_symbol(symbol)
+    df1 = _frames[sym]
+    lo = pd.Timestamp(int(start_ms), unit='ms', tz='UTC')
+    df1 = df1[df1.index >= lo]
+    if end_ms is not None:
+        df1 = df1[df1.index <= pd.Timestamp(int(end_ms), unit='ms', tz='UTC')]
+    max_items = max(1000, int(max_items))
+    # Ticks replace minutes one-for-at-least-one, so the max_items-th 1-min
+    # row bounds where the stream can possibly be cut.
+    hi_ms = int(end_ms) if end_ms is not None else None
+    if len(df1) > max_items:
+        cap = int(df1.index[max_items].value // 10**6)
+        hi_ms = cap if hi_ms is None else min(hi_ms, cap)
+    if hi_ms is None:
+        hi_ms = int(df1.index[-1].value // 10**6) if len(df1) else int(start_ms)
+
+    idx_ms = df1.index.asi8 // 10**6
+    keep = idx_ms <= hi_ms
+    tick_parts = []
+    tick_spans = []
+    n_ticks = 0
+    for day, first_ms, last_ms in tick_service.coverage(_data_dir, sym):
+        if last_ms < start_ms or first_ms > hi_ms:
+            continue
+        m0 = first_ms - first_ms % 60000
+        m1 = last_ms - last_ms % 60000
+        keep &= ~((idx_ms >= m0) & (idx_ms <= m1))
+        t = tick_service.load_day(_data_dir, sym, day)
+        t_ms = t.index.asi8 // 10**6
+        sel = (t_ms >= start_ms) & (t_ms <= hi_ms)
+        t_ms = t_ms[sel]
+        px = t['price'].to_numpy(dtype=float)[sel]
+        vol = t['volume'].to_numpy(dtype=np.int64)[sel]
+        if compact and len(t_ms) > 1:
+            # Merge consecutive same-ms same-price prints (price path and
+            # every fill decision are unchanged; 30-50% fewer items).
+            brk = np.ones(len(t_ms), dtype=bool)
+            brk[1:] = (t_ms[1:] != t_ms[:-1]) | (px[1:] != px[:-1])
+            grp = np.cumsum(brk) - 1
+            vol = np.bincount(grp, weights=vol).astype(np.int64)
+            t_ms, px = t_ms[brk], px[brk]
+        tick_parts.append((t_ms, px, vol))
+        tick_spans.append((m0, m1 + 60000))
+        n_ticks += len(t_ms)
+        if n_ticks >= max_items:
+            # Enough for this chunk — nothing past this day is needed.
+            hi_ms = min(hi_ms, last_ms)
+            keep &= idx_ms <= hi_ms
+            break
+
+    b = df1[keep]
+    b_ms = b.index.asi8 // 10**6
+    n_b = len(b_ms)
+    ts = np.concatenate([b_ms] + [p[0] for p in tick_parts]) if tick_parts else b_ms
+    o = np.concatenate([b['open'].to_numpy(float)] + [p[1] for p in tick_parts])
+    h = np.concatenate([b['high'].to_numpy(float)] + [p[1] for p in tick_parts])
+    l = np.concatenate([b['low'].to_numpy(float)] + [p[1] for p in tick_parts])
+    c = np.concatenate([b['close'].to_numpy(float)] + [p[1] for p in tick_parts])
+    v = np.concatenate([b['volume'].to_numpy(np.int64)] + [p[2] for p in tick_parts])
+    k = np.concatenate([np.ones(n_b, dtype=np.int8),
+                        np.zeros(len(ts) - n_b, dtype=np.int8)])
+    order = np.argsort(ts, kind='stable')
+    ts, o, h, l, c, v, k = (a[order] for a in (ts, o, h, l, c, v, k))
+
+    truncated_at = None
+    if len(ts) > max_items:
+        cut = max_items
+        # Back off to the start of the timestamp run so no run is split.
+        while cut > 0 and ts[cut] == ts[cut - 1]:
+            cut -= 1
+        if cut == 0:          # one enormous same-ms run — send it whole
+            cut = max_items
+            while cut < len(ts) and ts[cut] == ts[cut - 1]:
+                cut += 1
+        if cut < len(ts):
+            truncated_at = int(ts[cut])
+        ts, o, h, l, c, v, k = (a[:cut] for a in (ts, o, h, l, c, v, k))
+
+    # Segments over the returned span: tick-day spans, gaps = 1m.
+    seg_end = (truncated_at if truncated_at is not None
+               else (int(ts[-1]) + 1 if len(ts) else int(start_ms)))
+    segments = []
+    cur = int(start_ms)
+    for a, z in sorted(tick_spans):
+        a, z = max(a, cur), min(z, seg_end)
+        if z <= a:
+            continue
+        if a > cur:
+            segments.append({'start': cur, 'end': a, 'src': '1m'})
+        segments.append({'start': a, 'end': z, 'src': 'tick'})
+        cur = z
+    if cur < seg_end:
+        segments.append({'start': cur, 'end': seg_end, 'src': '1m'})
+
+    return {
+        'symbol': sym,
+        'ts': ts.astype(np.int64).tolist(),
+        'o': o.tolist(), 'h': h.tolist(), 'l': l.tolist(), 'c': c.tolist(),
+        'v': v.astype(np.int64).tolist(),
+        'k': k.astype(int).tolist(),
+        'segments': segments,
+        'truncated_at': truncated_at,
+    }
+
+
 def get_data_range(symbol: str | None = None) -> dict:
     sym = _resolve_symbol(symbol)
     df = _frames.get(sym)

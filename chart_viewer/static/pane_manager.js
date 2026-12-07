@@ -1194,14 +1194,26 @@
      *  pane not yet seeded (_replayBaseBars null) — the very next
      *  updateStatus() call seeds it; this one sub-tick is simply missed
      *  for a pane added mid-tick, self-corrects from the next tick on. */
-    onReplaySubTick(sub) {
+    onReplaySubTick(sub, defer) {
       const R = window.Replay;
       if (!R || !R.active || !sub) return;
       for (const pane of this.panes) {
         if (!pane.chart || !pane._replayBaseBars || !pane._replayBaseBars.length) continue;
         const paneTfMs = R.parseTfMs ? R.parseTfMs(pane.tf) : null;
         const isLive = Number.isFinite(paneTfMs) && Number.isFinite(R.subTfMs) && paneTfMs >= R.subTfMs;
-        if (isLive) this._aggregatePaneTick(pane, sub);
+        if (isLive) this._aggregatePaneTick(pane, sub, defer);
+      }
+    },
+
+    /** Tick replay batches: onReplaySubTick(sub, true) only aggregates;
+     *  this redraws each touched pane once per batch. */
+    flushReplayTicks() {
+      for (const pane of this.panes) {
+        if (!pane._replayDirty) continue;
+        pane._replayDirty = false;
+        if (pane.chart && pane._replayDisplayBars) {
+          try { pane.chart.applyNewData(pane._replayDisplayBars, false); } catch (e) {}
+        }
       }
     },
 
@@ -1212,7 +1224,7 @@
      *  period boundaries without hand-rolled ET-alignment math). Renders
      *  through the public applyNewData — see the module doc comment for
      *  why that's the deliberate choice over tick()'s private-API path. */
-    _aggregatePaneTick(pane, sub) {
+    _aggregatePaneTick(pane, sub, defer) {
       const bars = pane._replayDisplayBars;
       if (!bars) return;
       const dispStart = _findBarStart(pane._replayBaseBars, sub.timestamp);
@@ -1231,6 +1243,7 @@
         curBar.close = sub.close;
         curBar.volume = (curBar.volume || 0) + sub.volume;
       }
+      if (defer) { pane._replayDirty = true; return; }
       try { pane.chart.applyNewData(bars, false); } catch (e) {}
     },
 

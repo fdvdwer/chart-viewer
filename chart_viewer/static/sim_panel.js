@@ -524,6 +524,14 @@
     /** Called by replay.js after each tick. Step-7 will wire this in
      *  replay.js itself; for step 2 it's exposed but not yet called. */
     onReplayTick(preciseTs) {
+      this.engineStep(preciseTs);
+      this.refreshUi();
+    },
+
+    /** Matching half of onReplayTick — tick replay calls this once per
+     *  trade print (so fills happen in real print order) and refreshUi()
+     *  once per redraw batch. */
+    engineStep(preciseTs) {
       const bar = this.getLatestBar();
       // Only mark dirty when a fill happened — pure MAE/MFE bumps are
       // ephemeral (re-derived from closedHistory + bars on reload), no
@@ -533,6 +541,10 @@
       // preciseTs = the sub-bar replay.js just processed.
       this._sharpenFillTimes(fills, preciseTs);
       if (Array.isArray(fills) && fills.length) this._markDirty();
+      return fills;
+    },
+
+    refreshUi() {
       Panel.refresh();
       Overlays.sync();
     },

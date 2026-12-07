@@ -57,6 +57,22 @@ const Replay = {
   _paceTfMs: null,
 };
 const TICK_HISTORY_CAP = 1000;
+
+// ---- Tick replay (docs/specs/tick-replay-spec.md) ----------------------
+// Replay.subTf === 'tick' drives the replay from /api/replay_stream: every
+// trade print on trading days that have a tick file, the 1-min bar on days
+// that don't. Played on a simulated market clock, matched per print, redrawn
+// once per frame.
+const SUB_TICK_MS = 1;                 // "finer than any TF" sentinel for parseTfMs('tick')
+const TICK_STREAM_CHUNK = 150000;      // items per /api/replay_stream request
+const TICK_HISTORY_CAP_TICK = 60000;   // step-back snapshots kept in tick mode
+const MAX_TICKS_PER_FRAME = 5000;      // per play frame; the sim clock lags beyond this
+const TICK_FRAME_MS = 50;              // play-loop frame interval in tick mode
+const TICK_GAP_SKIP_MS = 5 * 60000;    // market gaps longer than this are skipped, not waited out
+function _isTickMode() { return Replay.subTf === 'tick'; }
+/** Step unit for `.` / `,` in tick mode: one minute, or the display bar
+ *  when that's finer (seconds charts). */
+function _tickStepMs() { return Math.min(60000, Replay.displayTfMs || 60000); }
 Replay.FOG_PX = 500;    // legacy — kept for safety, no longer used for replay fog
 const LOOKAHEAD_BARS = 100;   // always reserve 100 future time slots past cursor
 window.Replay = Replay;
@@ -120,7 +136,7 @@ function _redrawTickInPlace(barsAdded) {
     // a placeholder this tick, 0 for in-place same-bar mutation. The
     // overlayStore uses it to shift overlays when bars are appended at
     // the right edge.
-    const a = barsAdded ? 1 : 0;
+    const a = typeof barsAdded === 'number' ? barsAdded : (barsAdded ? 1 : 0);
     if (cs._overlayStore && typeof cs._overlayStore.updatePointPosition === 'function') {
       try { cs._overlayStore.updatePointPosition(a, undefined); } catch (e) {}
     }
@@ -201,6 +217,7 @@ function isPlaceholderBar(bar) {
 // ---- Helpers ----
 // TF convention: no suffix / "min" = minutes; s = second; m = month; h = hour; d = day; w = week.
 function parseTfMs(tf) {
+  if (tf === 'tick') return SUB_TICK_MS;
   const m = String(tf).match(/^(\d+)(min|[smhdw])?$/i);
   if (!m) return 60000;
   const n = parseInt(m[1], 10);
@@ -281,6 +298,123 @@ async function fetchSubBars(tf, startMs, endMs) {
   const r = await fetch(`/api/ohlcv?${params}`);
   if (!r.ok) throw new Error('sub-bar fetch failed');
   return r.json();
+}
+
+// ---- Tick stream loading ----
+// Trading days with a tick file, per symbol: [{day, start, end}]. Fetched
+// once per symbol per page load (enough to enable/disable the 逐筆 option).
+const _tickCoverage = {};
+async function _ensureTickCoverage(symbol) {
+  symbol = symbol || (window.App && window.App.currentSymbol);
+  if (!symbol || _tickCoverage[symbol]) return _tickCoverage[symbol] || [];
+  try {
+    const r = await fetch(`/api/tick_coverage?symbol=${encodeURIComponent(symbol)}`);
+    _tickCoverage[symbol] = r.ok ? await r.json() : [];
+  } catch (e) { _tickCoverage[symbol] = []; }
+  return _tickCoverage[symbol];
+}
+function _hasTickData() {
+  const sym = window.App && window.App.currentSymbol;
+  const c = sym && _tickCoverage[sym];
+  return !!(c && c.length);
+}
+
+/** One chunk of the hybrid tick / 1-min stream from `startMs` (inclusive),
+ *  expanded from the server's columnar form into sub-bar objects. */
+async function _fetchTickStream(startMs, endMs) {
+  const params = new URLSearchParams({
+    start: String(Math.round(startMs)),
+    max_items: String(TICK_STREAM_CHUNK),
+  });
+  if (Number.isFinite(endMs)) params.set('end', String(Math.round(endMs)));
+  const symbol = window.App && window.App.currentSymbol;
+  if (symbol) params.set('symbol', symbol);
+  const r = await fetch(`/api/replay_stream?${params}`);
+  if (!r.ok) throw new Error('tick stream fetch failed');
+  const d = await r.json();
+  // Seconds charts shade 1-min fallback bars (app.js CvFallbackShade keys
+  // off bar.fb); on minute+ charts no bar carries fb, so neither do these.
+  const markFb = _isSecondsTf(window.App && window.App.currentTF);
+  const n = d.ts.length;
+  const items = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const it = { timestamp: d.ts[i], open: d.o[i], high: d.h[i], low: d.l[i],
+                 close: d.c[i], volume: d.v[i] };
+    if (markFb) it.fb = d.k[i];
+    items[i] = it;
+  }
+  return { items, segments: d.segments || [], next: d.truncated_at };
+}
+
+/** Sub-bars from `startMs` for the current Replay.subTf: the tick stream in
+ *  tick mode (one chunk), else the classic /api/ohlcv sub-TF bars. */
+async function _loadSubBars(startMs, endMs) {
+  if (_isTickMode()) return _fetchTickStream(startMs, endMs);
+  return { items: await fetchSubBars(Replay.subTf, startMs, endMs), segments: null, next: null };
+}
+
+/** Install a freshly loaded sub-bar set (cursor reset / re-pick). Bumps the
+ *  stream generation so an in-flight prefetch for the OLD set is dropped. */
+function _commitSubBars(res) {
+  Replay.subBars = res ? res.items : [];
+  Replay.subSegments = res ? res.segments : null;
+  Replay._streamNext = res ? res.next : null;
+  Replay._streamGen = (Replay._streamGen || 0) + 1;
+  Replay.cursorIdx = 0;
+}
+
+function _streamHasMore() {
+  return _isTickMode() && Replay._streamNext != null;
+}
+
+/** Background-load the next tick chunk once ~80% of the current one is
+ *  played. Drops already-played items (keeping what step-back's history
+ *  still indexes) so a long session doesn't grow without bound. */
+let _prefetchPromise = null;
+function _maybePrefetch(force) {
+  if (!_streamHasMore() || _prefetchPromise) return _prefetchPromise;
+  const left = Replay.subBars.length - Replay.cursorIdx;
+  if (!force && left > Math.max(2000, Replay.subBars.length * 0.2)) return null;
+  const gen = Replay._streamGen;
+  const from = Replay._streamNext;
+  const endMs = Replay.baseBars.length
+    ? Replay.baseBars[Replay.baseBars.length - 1].timestamp + Replay.displayTfMs : undefined;
+  _prefetchPromise = (async () => {
+    try {
+      const res = await _fetchTickStream(from, endMs);
+      if (gen !== Replay._streamGen || !_isTickMode() || !Replay.active) return;
+      const hist = Replay.tickHistory;
+      const oldestNeeded = hist.length ? hist[0].cursorIdx : Replay.cursorIdx;
+      // Keep one played item before the cursor: SimController._pausedFillTs
+      // reads subBars[cursorIdx - 1].
+      const drop = Math.max(0, Math.min(oldestNeeded, Replay.cursorIdx - 1));
+      if (drop > 0) for (const h of hist) h.cursorIdx -= drop;
+      Replay.subBars = Replay.subBars.slice(drop).concat(res.items);
+      Replay.cursorIdx -= drop;
+      const segs = (Replay.subSegments || []).concat(res.segments);
+      const merged = [];
+      for (const sg of segs) {
+        const last = merged[merged.length - 1];
+        if (last && last.src === sg.src && last.end >= sg.start) last.end = Math.max(last.end, sg.end);
+        else merged.push({ ...sg });
+      }
+      Replay.subSegments = merged;
+      Replay._streamNext = res.next;
+    } catch (e) {
+      console.error('[tick-replay] prefetch failed', e);
+    } finally {
+      _prefetchPromise = null;
+    }
+  })();
+  return _prefetchPromise;
+}
+
+/** 'tick' | '1m' | null — which feed drives the replay at `ts`. */
+function _feedSrcAt(ts) {
+  const segs = Replay.subSegments;
+  if (!segs || !Number.isFinite(ts)) return null;
+  for (const sg of segs) if (ts >= sg.start && ts < sg.end) return sg.src;
+  return null;
 }
 
 // ---- Persistent save/restore (per layout × symbol) ---------------------
@@ -496,8 +630,11 @@ async function enterReplay(opts = {}) {
   // panes are open now (a saved preference is fine with nothing to get
   // wrong; with panes open, correctness for what's on screen NOW wins
   // over a stale saved value that predates them).
+  await _ensureTickCoverage(symbol);
   syncSubTfOptions(App.currentTF);
-  if (restoreCursor && restoreCursor.subTf && !_finestPaneMs()) {
+  if (restoreCursor && restoreCursor.subTf === 'tick') {
+    _selectTickIf(true);
+  } else if (restoreCursor && restoreCursor.subTf && !_finestPaneMs()) {
     const sel = document.getElementById('rep-subtf');
     if (sel && [...sel.options].some(o => o.value === restoreCursor.subTf)) {
       sel.value = restoreCursor.subTf;
@@ -527,6 +664,7 @@ async function enterReplay(opts = {}) {
 // Minutes use plain digits (no suffix, TradingView convention).
 const ALL_SUB_TFS = ['1', '3', '5', '15', '30', '1h', '4h', '1d'];
 function formatSubTfLabel(tf) {
+  if (tf === 'tick') return (window.I18n && window.I18n.t) ? window.I18n.t('replay.subTfTick') : '逐筆';
   const m = tf.match(/^(\d+)([a-z]?)$/i);
   if (!m) return tf;
   return m[1] + (m[2] ? m[2].toUpperCase() : '');
@@ -594,9 +732,18 @@ async function _applySubTf(tf) {
   if (!sel || !Replay.active) return;
   if (![...sel.options].some(o => o.value === tf)) return;
   if (tf === Replay.subTf) return;
+  const leavingTick = Replay.subTf === 'tick';
+  const unit = _tickStepMs();
   Replay.subTf = tf;
   Replay.subTfMs = parseTfMs(tf);
   pause();
+  // Tick → bars mid-minute: bar sub-TFs can only resume on a whole minute,
+  // so rebuild the partial from the boundary (re-plays < 1 minute).
+  if (leavingTick && Number.isFinite(Replay.cursorTimestamp)
+      && Replay.cursorTimestamp % unit !== 0) {
+    await setCursorAtTimestamp(Math.floor(Replay.cursorTimestamp / unit) * unit, { snapView: false });
+    return;
+  }
   // Re-fetch sub-bars using new sub-TF but KEEP cursorTimestamp + inProgressBar
   // (partial bar stays as-is, ticks will aggregate into it).
   await refreshSubBars();
@@ -608,6 +755,18 @@ function syncSubTfOptions(displayTf) {
   const dispMs = parseTfMs(displayTf);
   const autoPick = _autoPickSubTf(displayTf);
   sel.innerHTML = '';
+  // 逐筆 (tick replay) — never auto-picked (heavy); disabled when this
+  // symbol has no tick files at all.
+  {
+    const opt = document.createElement('option');
+    opt.value = 'tick';
+    opt.textContent = formatSubTfLabel('tick');
+    if (!_hasTickData()) {
+      opt.disabled = true;
+      opt.title = (window.I18n && window.I18n.t) ? window.I18n.t('replay.tickNoData') : '此商品沒有 tick 資料';
+    }
+    sel.appendChild(opt);
+  }
   // Seconds display TF (spec §11.3): every candidate in ALL_SUB_TFS is
   // coarser than the display bar, and stepping 1-min sub-bars would stamp
   // each minute onto the next seconds slot. The only valid driver is the
@@ -628,6 +787,16 @@ function syncSubTfOptions(displayTf) {
     if (tf === autoPick) opt.selected = true;
     sel.appendChild(opt);
   }
+}
+
+/** Re-select 逐筆 after a dropdown rebuild if `want` and it's enabled. */
+function _selectTickIf(want) {
+  if (!want) return false;
+  const sel = document.getElementById('rep-subtf');
+  const opt = sel && [...sel.options].find(o => o.value === 'tick');
+  if (!opt || opt.disabled) return false;
+  sel.value = 'tick';
+  return true;
 }
 
 // User-triggered exit — shows the save/leave/stay dialog first.
@@ -771,12 +940,11 @@ async function setCursorAtBarIdx(displayBarIdx) {
   const startMs = Replay.baseBars[displayBarIdx].timestamp;
   const endMs = Replay.baseBars[Replay.baseBars.length - 1].timestamp + Replay.displayTfMs;
   try {
-    Replay.subBars = await fetchSubBars(Replay.subTf, startMs, endMs);
+    _commitSubBars(await _loadSubBars(startMs, endMs));
   } catch (e) {
     console.error(e);
-    Replay.subBars = [];
+    _commitSubBars(null);
   }
-  Replay.cursorIdx = 0;
   Replay._subBarsStale = false;
   updateStatus();
   _refreshMini();
@@ -789,9 +957,17 @@ async function onTFChanged() {
   if (!Replay.active || !window.App) return;
   Replay.baseBars = window.App.currentBars.slice();
   Replay.displayTfMs = parseTfMs(window.App.currentTF);
+  const wasTick = Replay.subTf === 'tick';
   syncSubTfOptions(window.App.currentTF);
+  _selectTickIf(wasTick);
   Replay.subTf = document.getElementById('rep-subtf').value;
   Replay.subTfMs = parseTfMs(Replay.subTf);
+  // Tick mode resumes on a step boundary (see setCursorAtTimestamp); a
+  // mid-minute cursor would double-count that minute's prints.
+  if ((wasTick || _isTickMode()) && Number.isFinite(Replay.cursorTimestamp)) {
+    const u = Math.min(60000, Replay.displayTfMs || 60000);
+    Replay.cursorTimestamp = Math.floor(Replay.cursorTimestamp / u) * u;
+  }
   Replay.inProgressBar = null;
   Replay.tickHistory = [];      // clear undo stack — TF switch invalidates prior ticks
   _partialCache.binStart = null;     // TF change invalidates 1m cache (bin size changes)
@@ -890,12 +1066,11 @@ async function onTFChanged() {
     const startMs = Replay.cursorTimestamp;
     const endMs = Replay.baseBars[Replay.baseBars.length - 1].timestamp + Replay.displayTfMs;
     try {
-      Replay.subBars = await fetchSubBars(Replay.subTf, startMs, endMs);
+      _commitSubBars(await _loadSubBars(startMs, endMs));
     } catch (e) {
       console.error(e);
-      Replay.subBars = [];
+      _commitSubBars(null);
     }
-    Replay.cursorIdx = 0;
     Replay._subBarsStale = false;
     updateStatus();
   }
@@ -1003,6 +1178,9 @@ function _showPlaceholderWicks() {
 function tick() {
   if (!Replay.active) return;
   if (Replay.cursorIdx >= Replay.subBars.length) {
+    // Tick mode: the chunk ran out but the stream goes on — the next chunk
+    // is (being) fetched; callers wait for it rather than stopping.
+    if (_streamHasMore()) { _maybePrefetch(true); return; }
     pause();
     return;
   }
@@ -1010,6 +1188,35 @@ function tick() {
   // the view to the right edge, so we need to restore the user's zoom
   // position afterwards or the chart jumps forward on every tick.
   const _visBefore = Replay.chart.getVisibleRange && Replay.chart.getVisibleRange();
+  const sub = Replay.subBars[Replay.cursorIdx];
+  const isNewBar = _advanceOne(false);
+  _afterAdvance(_visBefore, isNewBar ? 1 : 0, false, sub.timestamp);
+}
+
+/** Play `subBars` items while `shouldConsume(sub)` holds (at most `maxN`),
+ *  matching orders on every item but redrawing ONCE at the end — the tick
+ *  replay batch (spec §6/§7). Returns how many items were played. */
+function _runTicks(shouldConsume, maxN) {
+  if (!Replay.active) return 0;
+  const _visBefore = Replay.chart.getVisibleRange && Replay.chart.getVisibleRange();
+  let n = 0, added = 0, lastTs = null;
+  while (n < maxN && Replay.cursorIdx < Replay.subBars.length) {
+    const sub = Replay.subBars[Replay.cursorIdx];
+    if (!shouldConsume(sub)) break;
+    if (_advanceOne(true)) added++;
+    lastTs = sub.timestamp;
+    n++;
+  }
+  if (n) _afterAdvance(_visBefore, added, true, lastTs);
+  if (_isTickMode()) _maybePrefetch(false);
+  return n;
+}
+
+/** State half of a replay step: consume subBars[cursorIdx] into the
+ *  display bars, record undo history, feed multi-TF panes, advance the
+ *  cursor. Batched (tick mode) also runs the order matcher here, once per
+ *  item, and defers every redraw to _afterAdvance. Returns isNewBar. */
+function _advanceOne(batched) {
   const sub = Replay.subBars[Replay.cursorIdx++];
   const dispStart = findDisplayBarStart(sub.timestamp) ?? sub.timestamp;
   const curBar = Replay.displayBars[Replay.cursorBarIdx];
@@ -1025,7 +1232,11 @@ function tick() {
     isNewBar,
     prevBar: curBar ? { ...curBar } : null,   // snapshot of cursorBarIdx BEFORE this tick
   });
-  if (Replay.tickHistory.length > TICK_HISTORY_CAP) Replay.tickHistory.shift();
+  if (batched || _isTickMode()) {
+    // Trim in bulk — shift() on a 60k array per print is O(n) each.
+    const h = Replay.tickHistory;
+    if (h.length > TICK_HISTORY_CAP_TICK + 2000) h.splice(0, h.length - TICK_HISTORY_CAP_TICK);
+  } else if (Replay.tickHistory.length > TICK_HISTORY_CAP) Replay.tickHistory.shift();
 
   if (isNewBar) {
     // Advance cursor to next slot — it was a placeholder, now it becomes the
@@ -1057,13 +1268,6 @@ function tick() {
       high: phHigh,    low: phLow,
       volume: 0, _placeholder: true,
     });
-    // Tick-rate redraw: the data array is mutated in place above, so
-    // we just need a layout pass — NOT applyNewData(Init) which would
-    // wipe crosshair + reset view (= flicker + drag-fight per tick).
-    // barsAdded=true because we pushed a new placeholder.
-    if (!_redrawTickInPlace(true)) {
-      Replay.chart.applyNewData(Replay.displayBars, false);
-    }
   } else {
     // Same bar — aggregate or initialize placeholder in place.
     if (isPlaceholderBar(curBar)) {
@@ -1081,25 +1285,44 @@ function tick() {
       curBar.volume = (curBar.volume || 0) + sub.volume;
     }
     Replay.inProgressBar = curBar;
-    // Same in-place redraw — `displayBars[cursorBarIdx]` was mutated
-    // (cur bar's OHLC) and KLineChart's _dataList is the same array.
-    // barsAdded=false (no structural change, just OHLC mutation).
-    if (!_redrawTickInPlace(false)) {
-      Replay.chart.applyNewData(Replay.displayBars, false);
-    }
   }
 
   // Multi-timeframe panes (pane_manager.js): live-aggregate this same
   // sub-tick into every pane whose own TF is coarse enough to make sense
   // of it. Fire-and-forget — pane_manager.js is fully responsible for
-  // guarding against panes that aren't ready yet.
+  // guarding against panes that aren't ready yet. Batched: aggregate now,
+  // redraw in _afterAdvance (flushReplayTicks).
   if (window.PaneManager && window.PaneManager.onReplaySubTick) {
-    window.PaneManager.onReplaySubTick(sub);
+    window.PaneManager.onReplaySubTick(sub, batched);
   }
 
   const nextSub = Replay.subBars[Replay.cursorIdx];
-  Replay.cursorTimestamp = nextSub ? nextSub.timestamp : (sub.timestamp + Replay.subTfMs);
+  Replay.cursorTimestamp = nextSub ? nextSub.timestamp
+    : (_streamHasMore() ? Replay._streamNext : sub.timestamp + Replay.subTfMs);
   _bumpMaxCursorTs();
+
+  // Tick mode matches every print on its own (spec §7): the display bar
+  // passed to processBar is cumulative up to THIS print, so a stop and a
+  // target inside one minute fill in their real order.
+  if (batched && window.SimController && window.SimController.engineStep) {
+    window.SimController.engineStep(sub.timestamp);
+  }
+  return isNewBar;
+}
+
+/** Render half of a replay step (once per tick() / per tick-mode batch):
+ *  chart redraw, panes, drawing re-anchor, sim UI, event log, view follow,
+ *  status. `added` = display bars appended since the last render. */
+function _afterAdvance(_visBefore, added, batched, lastTs) {
+  // Tick-rate redraw: the data array is mutated in place, so we just need a
+  // layout pass — NOT applyNewData(Init) which would wipe crosshair + reset
+  // view (= flicker + drag-fight per tick).
+  if (!_redrawTickInPlace(added)) {
+    Replay.chart.applyNewData(Replay.displayBars, false);
+  }
+  if (batched && window.PaneManager && window.PaneManager.flushReplayTicks) {
+    window.PaneManager.flushReplayTicks();
+  }
 
   // After applyNewData KLineChart reindexes overlay points by timestamp. Any
   // point with a "future" timestamp (placeholders or past-end projections)
@@ -1123,8 +1346,12 @@ function tick() {
   // early. Passing this sub-tick's own timestamp lets onReplayTick
   // sharpen just-filled orders' recorded time to it, without touching
   // whether/which orders fill.
-  if (window.SimController && window.SimController.onReplayTick) {
-    window.SimController.onReplayTick(sub.timestamp);
+  // Tick mode (batched) already matched every print in _advanceOne — here
+  // it only refreshes the panel + overlays once for the whole batch.
+  if (batched) {
+    if (window.SimController && window.SimController.refreshUi) window.SimController.refreshUi();
+  } else if (window.SimController && window.SimController.onReplayTick) {
+    window.SimController.onReplayTick(lastTs);
   }
 
   // Event log: poll structural-event indicators for new entries. Same
@@ -1179,6 +1406,7 @@ function tick() {
  *  we know what cutoff to feed it. Returns the predicted cursor
  *  timestamp, or null if we can't determine it. */
 function _predictPostStepCursorTs() {
+  if (_isTickMode()) return _tickStepBackTarget();
   if (Replay.tickHistory && Replay.tickHistory.length > 0) {
     return Replay.tickHistory[Replay.tickHistory.length - 1].cursorTimestamp;
   }
@@ -1290,6 +1518,49 @@ async function _handleStepBackThroughTrades(cutoffTs, trades) {
   }
   return false;
 }
+/** Tick mode: where `,` lands — the start of the step unit (minute, or the
+ *  display bar on seconds charts) holding the last played print; if the
+ *  cursor already sits on a boundary, the one before it. */
+function _tickStepBackTarget() {
+  const unit = _tickStepMs();
+  const last = Replay.subBars[Replay.cursorIdx - 1];
+  const ref = (last && Replay.tickHistory.length) ? last.timestamp
+    : (Number.isFinite(Replay.cursorTimestamp) ? Replay.cursorTimestamp - 1 : null);
+  return ref == null ? null : Math.floor(ref / unit) * unit;
+}
+
+/** Undo one tickHistory entry (state only — caller redraws). */
+function _popHistoryOne() {
+  const h = Replay.tickHistory.pop();
+  Replay.cursorIdx = h.cursorIdx;
+  Replay.cursorTimestamp = h.cursorTimestamp;
+  // _bumpMaxCursorTs is monotonic — backward jump is a no-op, but keep
+  // the call here so every cursor mutation has the bump alongside it.
+  _bumpMaxCursorTs();
+  if (h.isNewBar) {
+    // Undo "advance cursor": turn the just-placed bar back into a
+    // placeholder and drop cursorBarIdx to its pre-advance value.
+    const placeTs = Replay.displayBars[Replay.cursorBarIdx].timestamp;
+    const fillPrice = Replay.placeholderFillPrice || 0;
+    const phHigh = Number.isFinite(Replay.placeholderHigh) ? Replay.placeholderHigh : fillPrice;
+    const phLow  = Number.isFinite(Replay.placeholderLow)  ? Replay.placeholderLow  : fillPrice;
+    Replay.displayBars[Replay.cursorBarIdx] = {
+      timestamp: placeTs,
+      open: fillPrice, close: fillPrice,
+      high: phHigh,    low: phLow,
+      volume: 0, _placeholder: true,
+    };
+    Replay.cursorBarIdx = h.cursorBarIdx;
+    Replay.displayBars.pop();
+  } else {
+    // Undo in-place aggregation: restore prior OHLC at cursorBarIdx.
+    Replay.cursorBarIdx = h.cursorBarIdx;
+    if (h.prevBar) {
+      Replay.displayBars[Replay.cursorBarIdx] = { ...h.prevBar };
+    }
+  }
+}
+
 async function stepBack() {
   if (!Replay.active) return;
   pause();
@@ -1322,33 +1593,36 @@ async function stepBack() {
   const _visBefore = Replay.chart.getVisibleRange && Replay.chart.getVisibleRange();
   const _cursorBefore = Replay.cursorBarIdx;
 
-  if (Replay.tickHistory.length) {
-    const h = Replay.tickHistory.pop();
-    Replay.cursorIdx = h.cursorIdx;
-    Replay.cursorTimestamp = h.cursorTimestamp;
-    // _bumpMaxCursorTs is monotonic — backward jump is a no-op, but keep
-    // the call here so every cursor mutation has the bump alongside it.
-    _bumpMaxCursorTs();
-    if (h.isNewBar) {
-      // Undo "advance cursor": turn the just-placed bar back into a
-      // placeholder and drop cursorBarIdx to its pre-advance value.
-      const placeTs = Replay.displayBars[Replay.cursorBarIdx].timestamp;
-      const fillPrice = Replay.placeholderFillPrice || 0;
-      const phHigh = Number.isFinite(Replay.placeholderHigh) ? Replay.placeholderHigh : fillPrice;
-      const phLow  = Number.isFinite(Replay.placeholderLow)  ? Replay.placeholderLow  : fillPrice;
-      Replay.displayBars[Replay.cursorBarIdx] = {
-        timestamp: placeTs,
-        open: fillPrice, close: fillPrice,
-        high: phHigh,    low: phLow,
-        volume: 0, _placeholder: true,
-      };
-      Replay.cursorBarIdx = h.cursorBarIdx;
-      Replay.displayBars.pop();
+  // Tick mode: `,` rewinds to the previous step boundary (spec §5.4) —
+  // pop every print at/after it from tickHistory; if the history runs out
+  // first (trimmed, or a fresh pick), rebuild from that boundary instead.
+  const tickTarget = _isTickMode() ? _tickStepBackTarget() : null;
+  const canPop = Replay.tickHistory.length && (tickTarget == null || (() => {
+    const top = Replay.tickHistory[Replay.tickHistory.length - 1];
+    const sub = Replay.subBars[top.cursorIdx];
+    return sub && sub.timestamp >= tickTarget;
+  })());
+  if (canPop) {
+    if (tickTarget == null) {
+      _popHistoryOne();
     } else {
-      // Undo in-place aggregation: restore prior OHLC at cursorBarIdx.
-      Replay.cursorBarIdx = h.cursorBarIdx;
-      if (h.prevBar) {
-        Replay.displayBars[Replay.cursorBarIdx] = { ...h.prevBar };
+      const H = Replay.tickHistory;
+      while (H.length) {
+        const sub = Replay.subBars[H[H.length - 1].cursorIdx];
+        if (!sub || sub.timestamp < tickTarget) break;
+        _popHistoryOne();
+      }
+      // History ran out while a print at/after the target is still played
+      // (history was trimmed): rebuild the display from the boundary.
+      const stillPlayed = !H.length && Replay.subBars[Replay.cursorIdx - 1];
+      if (stillPlayed && stillPlayed.timestamp >= tickTarget) {
+        await setCursorAtTimestamp(tickTarget, { snapView: false });
+        if (_visBefore && Replay.chart.getVisibleRange && Replay.chart.scrollToDataIndex) {
+          _setViewRightAt(Replay.chart, _visBefore.to + (Replay.cursorBarIdx - _cursorBefore));
+        }
+        _refreshMini();
+        _markReplayDirty();
+        return;
       }
     }
     const active = Replay.displayBars[Replay.cursorBarIdx];
@@ -1379,7 +1653,7 @@ async function stepBack() {
 
   // Rewind past pick: cursor moves back by one sub-TF step
   if (Replay.cursorTimestamp == null || !Replay.baseBars.length) return;
-  const newTs = Replay.cursorTimestamp - Replay.subTfMs;
+  const newTs = tickTarget != null ? tickTarget : Replay.cursorTimestamp - Replay.subTfMs;
   if (newTs < Replay.baseBars[0].timestamp) return;
   await setCursorAtTimestamp(newTs, { snapView: false });
   // Cursor-delta-based view shift — same behavior as fast-path so the user's
@@ -1403,6 +1677,10 @@ let _cursorReqCounter = 0;
 
 async function setCursorAtTimestamp(ts, opts = {}) {
   const { snapView = true } = opts;
+  // Tick mode: the partial bar is rebuilt from 1-min bars, which can only
+  // stop on a whole minute — a mid-minute cursor would show that whole
+  // minute AND replay its remaining prints again. Start at the boundary.
+  if (_isTickMode() && Number.isFinite(ts)) ts = Math.floor(ts / _tickStepMs()) * _tickStepMs();
   const reqId = ++_cursorReqCounter;
 
   // Load a bounded history window around ts when it's a DEEP-history jump:
@@ -1526,6 +1804,12 @@ async function ensureSubBarsReady() {
       && Replay.cursorIdx < Replay.subBars.length) {
     return;
   }
+  // Tick mode, current chunk played out but the stream goes on: append the
+  // next chunk instead of refetching from the cursor (keeps step-back history).
+  if (!Replay._subBarsStale && Replay.subBars.length && _streamHasMore()) {
+    await _maybePrefetch(true);
+    return;
+  }
   if (_subBarsFetchPromise) {
     await _subBarsFetchPromise;
     return;
@@ -1534,16 +1818,15 @@ async function ensureSubBarsReady() {
   _subBarsFetchPromise = (async () => {
     const endMs = Replay.baseBars[Replay.baseBars.length - 1].timestamp + Replay.displayTfMs;
     try {
-      const subs = await fetchSubBars(Replay.subTf, cursorAtStart, endMs);
+      const res = await _loadSubBars(cursorAtStart, endMs);
       // If cursor moved during the fetch, this result is stale — discard.
       if (cursorAtStart === Replay.cursorTimestamp) {
-        Replay.subBars = subs;
-        Replay.cursorIdx = 0;
+        _commitSubBars(res);
         Replay._subBarsStale = false;
       }
     } catch (e) {
       console.error(e);
-      if (cursorAtStart === Replay.cursorTimestamp) Replay.subBars = [];
+      if (cursorAtStart === Replay.cursorTimestamp) _commitSubBars(null);
     } finally {
       _subBarsFetchPromise = null;
     }
@@ -1558,12 +1841,11 @@ async function refreshSubBars() {
   const startMs = Replay.cursorTimestamp;
   const endMs = Replay.baseBars[Replay.baseBars.length - 1].timestamp + Replay.displayTfMs;
   try {
-    Replay.subBars = await fetchSubBars(Replay.subTf, startMs, endMs);
+    _commitSubBars(await _loadSubBars(startMs, endMs));
   } catch (e) {
     console.error(e);
-    Replay.subBars = [];
+    _commitSubBars(null);
   }
-  Replay.cursorIdx = 0;
   updateStatus();
 }
 
@@ -1608,7 +1890,67 @@ async function buildPartialBar(binStart, cursorTs) {
 }
 
 function jumpToEnd() {
+  if (_isTickMode()) { _runTicks(() => true, Infinity); return; }
   while (Replay.cursorIdx < Replay.subBars.length) tick();
+}
+
+/** `.` in tick mode: play every print up to the next step boundary (one
+ *  minute, or one display bar on seconds charts), redrawing once. Waits for
+ *  the next stream chunk when the current one runs out mid-step. */
+let _tickStepBusy = false;
+async function _stepForwardTick() {
+  if (_tickStepBusy) return;
+  _tickStepBusy = true;
+  try {
+    await ensureSubBarsReady();
+    const first = Replay.subBars[Replay.cursorIdx];
+    if (!first) return;
+    const unit = _tickStepMs();
+    const boundary = Math.floor(first.timestamp / unit) * unit + unit;
+    for (;;) {
+      _runTicks(sub => sub.timestamp < boundary, Infinity);
+      if (Replay.cursorIdx < Replay.subBars.length || !_streamHasMore()) break;
+      await _maybePrefetch(true);
+      if (!Replay.active || !_isTickMode()) break;
+    }
+  } finally {
+    _tickStepBusy = false;
+  }
+}
+
+/** Tick-mode play frame: advance the simulated market clock by real elapsed
+ *  time × speed (speed N = N market minutes per real second) and play every
+ *  item up to it (spec §6). */
+function _tickClockFrame() {
+  if (!Replay.playing || !Replay.active) return;
+  const now = performance.now();
+  const dt = Math.min(250, now - (Replay._clockLast || now));
+  Replay._clockLast = now;
+  Replay._simNow += dt * Replay.speed * 60;     // speed × 60000 market-ms per 1000 real-ms
+  if (Replay.cursorIdx >= Replay.subBars.length) {
+    if (_streamHasMore()) {
+      // Starved: hold the clock at the last print until the chunk lands.
+      _maybePrefetch(true);
+      Replay._simNow = Replay._lastPlayedTs ?? Replay._simNow;
+      updateStatus();
+      return;
+    }
+    pause();
+    return;
+  }
+  const next = Replay.subBars[Replay.cursorIdx];
+  // Session breaks / weekends: jump the clock instead of waiting them out.
+  if (next.timestamp > Replay._simNow
+      && (Replay._lastPlayedTs == null || next.timestamp - Replay._lastPlayedTs > TICK_GAP_SKIP_MS)) {
+    Replay._simNow = next.timestamp;
+  }
+  const limit = Replay._simNow;
+  const n = _runTicks(sub => sub.timestamp <= limit, MAX_TICKS_PER_FRAME);
+  if (n) {
+    Replay._lastPlayedTs = Replay.subBars[Replay.cursorIdx - 1].timestamp;
+    // Fast tape: let the clock lag instead of stalling the UI.
+    if (n >= MAX_TICKS_PER_FRAME) Replay._simNow = Replay._lastPlayedTs;
+  }
 }
 
 // Lock / unlock chart horizontal pan for the duration of playback.
@@ -1632,6 +1974,16 @@ async function play() {
   if (!Replay.active) return;                 // user may have exited while we awaited
   Replay.playing = true;
   _setChartInteractionLocked(true);
+  if (_isTickMode()) {
+    const prev = Replay.subBars[Replay.cursorIdx - 1];
+    Replay._lastPlayedTs = prev ? prev.timestamp : null;
+    Replay._simNow = Number.isFinite(Replay.cursorTimestamp) ? Replay.cursorTimestamp
+      : (Replay.subBars[Replay.cursorIdx] || {}).timestamp;
+    Replay._clockLast = performance.now();
+    Replay.intervalHandle = setInterval(_tickClockFrame, TICK_FRAME_MS);
+    updatePlayIcon();
+    return;
+  }
   Replay.intervalHandle = setInterval(_tickBatch, tickIntervalMs());
   updatePlayIcon();
 }
@@ -1665,6 +2017,35 @@ function updateStatus() {
   if (!el) return;
   if (!Replay.active) { el.textContent = ''; return; }
   const remaining = Replay.subBars.length - Replay.cursorIdx;
+  el.classList.remove('rep-status-fallback');
+  if (_isTickMode() && Number.isFinite(Replay.cursorTimestamp)) {
+    // 逐筆: say which feed is driving right now (spec §5.3) instead of a
+    // remaining count (the stream is loaded in chunks).
+    const t_ = (k) => (window.I18n && window.I18n.t) ? window.I18n.t(k) : k;
+    const starving = remaining <= 0 && _streamHasMore();
+    const src = _feedSrcAt(Replay.cursorTimestamp)
+      || _feedSrcAt((Replay.subBars[Replay.cursorIdx - 1] || {}).timestamp);
+    const label = starving ? t_('replay.srcLoading')
+      : src === '1m' ? t_('replay.srcFallback') : t_('replay.srcTick');
+    // Last played print, in the chart's own clock (ET = the exchange wall
+    // clock shifted by the bar-end label convention, same as the time axis).
+    const last = Replay.subBars[Replay.cursorIdx - 1];
+    let tStr = '';
+    if (last) {
+      try {
+        tStr = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/New_York',
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+          .format(new Date(last.timestamp));
+      } catch (e) { tStr = new Date(last.timestamp).toISOString().slice(0, 19); }
+    }
+    el.textContent = tStr ? `${tStr}  ·  ${label}` : label;
+    if (src === '1m') el.classList.add('rep-status-fallback');
+    if (window.PaneManager && window.PaneManager.onReplayStatusUpdate) {
+      window.PaneManager.onReplayStatusUpdate();
+    }
+    return;
+  }
   // Status format not in spec §3.3 master dictionary — translate inline.
   // zh: "T · 剩 N subTf"  /  en: "T · N subTf left"
   const lang = (window.I18n && window.I18n.lang) || 'zh';
@@ -2466,6 +2847,7 @@ function init(chart) {
   document.getElementById('rep-play').addEventListener('click', togglePlay);
   document.getElementById('rep-step-back').addEventListener('click', stepBack);
   document.getElementById('rep-step').addEventListener('click', async () => {
+    if (_isTickMode()) { await _stepForwardTick(); return; }
     await ensureSubBarsReady();
     tick();
   });
@@ -2494,6 +2876,12 @@ function init(chart) {
     // user just picked (native <select> behavior) even when it now
     // differs from Replay.subTf — that's intentional: it reflects pace,
     // not precision.
+    if (e.target.value === 'tick') {
+      // 逐筆 is both pace (sim clock) and precision — no auto-pick.
+      Replay._paceTfMs = null;
+      await _applySubTf('tick');
+      return;
+    }
     Replay._paceTfMs = parseTfMs(e.target.value);
     const displayTf = (window.App && window.App.currentTF) || Replay.subTf;
     await _applySubTf(_autoPickSubTf(displayTf));
@@ -2533,7 +2921,8 @@ function init(chart) {
     // Arrow keys are left to KLineChart for panning.
     if (Replay.active && !e.ctrlKey && !e.altKey && !e.metaKey) {
       if (e.key === '.' || e.key === '>' || e.code === 'Period') {
-        (async () => { await ensureSubBarsReady(); tick(); })();
+        if (_isTickMode()) _stepForwardTick();
+        else (async () => { await ensureSubBarsReady(); tick(); })();
         e.preventDefault();
       } else if (e.key === ',' || e.key === '<' || e.code === 'Comma') {
         stepBack();
@@ -2591,6 +2980,7 @@ Replay.stepBack = stepBack;
 // syncSubTfOptions anyway) or the pick doesn't change anything.
 Replay.autoAlignSubTf = async function () {
   if (!Replay.active || !window.App) return;
+  if (_isTickMode()) return;      // 逐筆 is already finer than any pane
   await _applySubTf(_autoPickSubTf(window.App.currentTF));
 };
 // Exposed so app.js can orchestrate symbol switches cleanly:
@@ -2612,10 +3002,14 @@ Replay.enterReplayRestore = async function (saved) {
   Replay.inProgressBar = null;
   Replay.tickHistory = [];
   Replay.displayTfMs = parseTfMs(App.currentTF);
+  await _ensureTickCoverage(App.currentSymbol);
   syncSubTfOptions(App.currentTF);
   // See enterReplay's own comment: a saved subTf only overrides the
-  // auto-pick when no multi-timeframe panes are open right now.
-  if (saved && saved.subTf && !_finestPaneMs()) {
+  // auto-pick when no multi-timeframe panes are open right now (逐筆 is
+  // finer than any pane, so it's always kept).
+  if (saved && saved.subTf === 'tick') {
+    _selectTickIf(true);
+  } else if (saved && saved.subTf && !_finestPaneMs()) {
     const sel = document.getElementById('rep-subtf');
     if (sel && [...sel.options].some(o => o.value === saved.subTf)) sel.value = saved.subTf;
   }

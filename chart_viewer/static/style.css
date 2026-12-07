@@ -870,6 +870,7 @@ body.pane-resizing, body.pane-resizing * { user-select: none; }
 .rdp-ok { background: #f0f0f0; color: #131722; border-color: #f0f0f0; font-weight: 600; }
 .rdp-ok:hover { background: #fff; }
 .replay-status { font-size: 11px; color: #787b86; padding: 0 6px; min-width: 110px; }
+.replay-status.rep-status-fallback { color: #c9a227; }   /* 逐筆 replay running on 1-min fallback */
 #rep-speed, #rep-subtf { padding: 4px 6px; }
 
 /* ========== Object tree panel ========== */

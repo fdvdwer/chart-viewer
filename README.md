@@ -102,6 +102,14 @@ ts,price,volume,tick_type
 - Ticks must add up to your 1-minute bars: the ticks from `09:30:00` to
   `09:30:59` are the bar your 1-minute file labels `09:31`
 
+The same tick files drive **tick replay**: pick `Tick` in the replay bar's
+sub-bar menu. Bars then grow print by print and simulated orders fill in
+real print order (a stop and a target hit inside one minute fill in the
+order they actually traded). Days without a tick file fall back to the
+1-minute bars automatically; the replay status shows which feed is
+running. Speed `N` = N market minutes per second; `.` / `,` step one
+minute forward / back.
+
 ## Stack
 
 | Layer | What |

@@ -637,6 +637,34 @@ function ocoPair(e) {
 }
 
 // =================================================================
+// 20. Tick replay (tick-replay-spec §7): one minute dips through the SL and
+//     THEN rallies through the TP. Fed print by print — the cumulative
+//     display bar after every print, exactly as replay.js's tick mode calls
+//     engineStep — the stop must fill first and the target be cancelled.
+// =================================================================
+{
+  const e = freshEngine();
+  const b = e.placeBracket({
+    entry: { side: 'buy', type: 'market', qty: 1 },
+    takeProfit: 26550, stopLoss: 26480,
+  });
+  e.processBar(bar(26500, 26510, 26495, 26505));          // entry fills
+  _ts += 60_000;
+  const minuteTs = _ts;
+  const prints = [26505, 26495, 26478, 26490, 26530, 26555, 26552];
+  const cum = { timestamp: minuteTs, open: prints[0], high: prints[0], low: prints[0], close: prints[0], volume: 0 };
+  for (const p of prints) {
+    cum.high = Math.max(cum.high, p); cum.low = Math.min(cum.low, p); cum.close = p; cum.volume++;
+    e.processBar({ ...cum });
+  }
+  const closed = e.getPositionHistory()[0];
+  check('20.tick.sl.first', closed && closed.closeReason === 'sl_hit',
+    JSON.stringify(closed && closed.closeReason));
+  check('20.tick.tp.cancelled', e.getOrder(b.tpId).status === 'cancelled');
+  check('20.tick.flat', e.getPositions().length === 0);
+}
+
+// =================================================================
 // Done.
 // =================================================================
 console.log(`\n=== ${pass} passed, ${fail} failed ===`);
