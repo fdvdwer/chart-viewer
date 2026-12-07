@@ -119,6 +119,26 @@ import re
 # Supports: "15" (plain = minutes), "15m" (month), "1h", "1d", "1w", "1min" (alias)
 _TF_PATTERN = re.compile(r'^(\d+)([a-zA-Z]*)$')
 
+# Folder the symbol files were loaded from — tick_service looks for
+# <_data_dir>/ticks/<SYMBOL>/ under it (seconds TFs, spec §11).
+_data_dir: str | None = None
+
+# Seconds TFs ("30s", "5s"): only divisors of 60, so every whole minute sits
+# on the grid and a 1-min fallback bar has a slot of its own (spec §11.1).
+_SECONDS_TF = re.compile(r'^(\d+)s$', re.IGNORECASE)
+VALID_SECONDS = (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30)
+
+
+def seconds_of(tf: str) -> int | None:
+    """30 for '30s', None for any non-seconds TF. Raises on '7s' etc."""
+    m = _SECONDS_TF.match(tf or '')
+    if not m:
+        return None
+    n = int(m.group(1))
+    if n not in VALID_SECONDS:
+        raise ValueError(f"seconds TF must divide 60 ({VALID_SECONDS}), got {tf!r}")
+    return n
+
 
 def _normalize_tf(tf: str) -> str:
     """Normalize TF to pandas resample freq.
@@ -317,8 +337,9 @@ def init_cache(data_dir: str, start: str | None = None, end: str | None = None):
     into memory so switching is a dict lookup. Loads are run in parallel
     via a ThreadPoolExecutor — pandas.read_csv + tz conversion release
     the GIL, so threading scales near-linearly with disk concurrency."""
-    global _frames, _default_symbol
+    global _frames, _default_symbol, _data_dir
     _frames = {}
+    _data_dir = data_dir
     files = _scan_data_files(data_dir)
     if not files:
         # Empty data dir is a valid first-run state — the frontend will show an
@@ -442,23 +463,86 @@ def get_ohlcv(
         df = df[df.index >= pd.Timestamp(start, tz='UTC')]
     if end:
         df = df[df.index <= pd.Timestamp(end, tz='UTC')]
-    df = resample(df, tf)
+    secs = seconds_of(tf)
+    if secs is not None:
+        df = _seconds_frame(sym, df, secs, start=start, end=end,
+                            before=before, limit=limit)
+    else:
+        df = resample(df, tf)
     if before is not None:
         bts = pd.Timestamp(int(before), unit='ms', tz='UTC')
         df = df[df.index < bts]
     if limit is not None and limit > 0 and len(df) > limit:
         df = df.tail(int(limit))
     ts = (df.index.astype(np.int64) // 10**6).tolist()  # ms
+    has_fb = 'fb' in df.columns
+    o, h, l, c = (df[k].to_numpy(dtype=float) for k in ('open', 'high', 'low', 'close'))
+    v = df['volume'].to_numpy(dtype=np.int64)
+    fb = df['fb'].to_numpy(dtype=np.int8) if has_fb else None
     out = []
-    for i, (_, row) in enumerate(df.iterrows()):
-        out.append({
+    for i in range(len(ts)):
+        bar = {
             'timestamp': int(ts[i]),
-            'open': float(row['open']),
-            'high': float(row['high']),
-            'low': float(row['low']),
-            'close': float(row['close']),
-            'volume': int(row['volume']),
-        })
+            'open': float(o[i]), 'high': float(h[i]),
+            'low': float(l[i]), 'close': float(c[i]),
+            'volume': int(v[i]),
+        }
+        if has_fb:
+            bar['fb'] = int(fb[i])
+        out.append(bar)
+    return out
+
+
+def _seconds_frame(sym: str, df1: pd.DataFrame, secs: int, *, start=None,
+                   end=None, before=None, limit=None) -> pd.DataFrame:
+    """N-second bars (spec §11.2): tick-built bars for every trading day that
+    has a tick file, the 1-min bar itself (on its whole-minute slot, flagged
+    fb=1) everywhere else. Never resamples the whole 1-min history — that
+    would materialise tens of millions of empty bins."""
+    import tick_service
+    if before is not None:
+        df1 = df1[df1.index < pd.Timestamp(int(before), unit='ms', tz='UTC')]
+    if limit is not None and limit > 0 and len(df1) > limit:
+        # Tick days only ADD rows per minute, so the final tail(limit) lies
+        # inside the 1-min tail(limit)'s time span — safe to pre-trim.
+        df1 = df1.tail(int(limit))
+    lo_ms = int(df1.index[0].value // 10**6) if len(df1) else None
+    if start:
+        s_ms = int(pd.Timestamp(start, tz='UTC').value // 10**6)
+        lo_ms = s_ms if lo_ms is None else min(lo_ms, s_ms)
+    hi_ms = None
+    if end:
+        hi_ms = int(pd.Timestamp(end, tz='UTC').value // 10**6)
+    if before is not None:
+        hi_ms = int(before) - 1 if hi_ms is None else min(hi_ms, int(before) - 1)
+
+    base = df1[['open', 'high', 'low', 'close', 'volume']].copy()
+    base['fb'] = np.int8(1)
+    parts = []
+    keep = np.ones(len(base), dtype=bool)
+    idx_ms = base.index.asi8 // 10**6
+    for day, first_ms, last_ms in tick_service.coverage(_data_dir, sym):
+        if lo_ms is not None and last_ms < lo_ms:
+            continue
+        if hi_ms is not None and first_ms > hi_ms:
+            continue
+        bars = tick_service.seconds_bars(_data_dir, sym, day, secs)
+        if bars.empty:
+            continue
+        bars['fb'] = np.int8(0)
+        parts.append(bars)
+        # Drop the 1-min bars this day's ticks replace (whole minutes from
+        # the first tick's minute through the last tick's minute).
+        m0 = first_ms - first_ms % 60000
+        m1 = last_ms - last_ms % 60000
+        keep &= ~((idx_ms >= m0) & (idx_ms <= m1))
+    if not parts:
+        return base
+    out = pd.concat([base[keep]] + parts).sort_index(kind='stable')
+    if start:
+        out = out[out.index >= pd.Timestamp(start, tz='UTC')]
+    if end:
+        out = out[out.index <= pd.Timestamp(end, tz='UTC')]
     return out
 
 

@@ -431,6 +431,8 @@ def api_ohlcv(
             tf=tf, symbol=symbol, start=start, end=end, before=before, limit=limit)
     except KeyError as e:
         raise HTTPException(404, str(e))
+    except ValueError as e:      # e.g. a seconds TF that doesn't divide 60
+        raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(500, str(e))
 

@@ -56,10 +56,74 @@ function _ohlcTooltipCustom() {
 // instances for the multi-timeframe pane feature; App.chart / the i18n
 // listener are only wired for the default 'chart' container so the
 // single-pane (today's) behaviour is completely unchanged.
+// ----- Seconds-TF fallback shading (tick-replay-spec §11.3) -----
+// On a seconds TF the backend marks bars that are really the 1-min bar
+// (no tick file for that trading day) with fb=1. Bar-count indicators
+// (pivot strength, N-wave, BOS) mean a different amount of time there, so
+// those stretches get a faint background band. Created on every chart;
+// draws nothing unless the visible bars carry fb=1, so non-seconds TFs are
+// untouched. Name is filtered out of the object tree (drawing.js).
+const FALLBACK_SHADE_NAME = 'CvFallbackShade';
+let _fallbackShadeRegistered = false;
+function _registerFallbackShade() {
+  if (_fallbackShadeRegistered) return;
+  _fallbackShadeRegistered = true;
+  klinecharts.registerIndicator({
+    name: FALLBACK_SHADE_NAME,
+    shortName: '',
+    figures: [],
+    styles: { tooltip: { showRule: 'none' } },
+    calc: (dataList) => dataList.map(() => ({})),
+    draw: ({ ctx, kLineDataList, visibleRange, bounding, barSpace, xAxis }) => {
+      if (!kLineDataList || !visibleRange) return false;
+      const from = Math.max(0, visibleRange.from);
+      const to = Math.min(kLineDataList.length, visibleRange.to);
+      const half = (barSpace && barSpace.halfGapBar != null)
+        ? barSpace.halfGapBar : ((barSpace && barSpace.gapBar) || 6) / 2;
+      ctx.save();
+      ctx.fillStyle = 'rgba(255, 193, 7, 0.07)';
+      let runStart = -1;
+      const flush = (endIdx) => {
+        const x0 = xAxis.convertToPixel(runStart) - half;
+        const x1 = xAxis.convertToPixel(endIdx) + half;
+        ctx.fillRect(x0, 0, x1 - x0, bounding.height);
+      };
+      for (let i = from; i < to; i++) {
+        const isFb = kLineDataList[i] && kLineDataList[i].fb === 1;
+        if (isFb && runStart < 0) runStart = i;
+        if (!isFb && runStart >= 0) { flush(i - 1); runStart = -1; }
+      }
+      if (runStart >= 0) flush(to - 1);
+      ctx.restore();
+      return false;
+    },
+  });
+}
+
+/** TF string a chart container is showing: main chart = App.currentTF,
+ *  a multi-TF pane = that pane's own tf. */
+function _tfOfContainer(containerId) {
+  if (containerId === 'chart') return App.currentTF;
+  const PM = window.PaneManager;
+  const p = PM && Array.isArray(PM.panes) && PM.panes.find((x) => x.containerId === containerId);
+  return p ? p.tf : null;
+}
+
 function initChart(containerId = 'chart') {
   const chart = klinecharts.init(containerId, {
     locale: _klineLocale(),
     timezone: DISPLAY_TZ,
+    // Seconds TFs (tick-replay-spec §11.3): KLineChart's built-in time
+    // formats stop at minutes, so two 30s bars would show the same
+    // crosshair/tooltip time. Append :ss to any HH:mm format while this
+    // chart shows a seconds TF; everything else is the stock formatter.
+    customApi: {
+      formatDate: (dtf, ts, format, type) => {
+        const tf = _tfOfContainer(containerId);
+        if (tf && /^\d+s$/i.test(tf) && /HH:mm$/.test(format)) format += ':ss';
+        return klinecharts.utils.formatDate(dtf, ts, format);
+      },
+    },
     styles: {
       grid: {
         horizontal: { color: 'rgba(42,46,57,0.5)' },
@@ -112,6 +176,10 @@ function initChart(containerId = 'chart') {
     false,
     { id: 'pane_vol', height: 90, dragEnabled: false }
   );
+  try {
+    _registerFallbackShade();
+    chart.createIndicator({ name: FALLBACK_SHADE_NAME }, true, { id: 'candle_pane' });
+  } catch (e) { console.warn('[app] fallback shade init failed', e); }
 
   if (containerId === 'chart') {
     App.chart = chart;
@@ -405,20 +473,34 @@ async function switchSymbol(symbol) {
 
 // ----- TradingView-style timeframe input popup -----
 //   Plain digits → minutes (no suffix). e.g. "15" = 15 分鐘
-//   m/h/d/w suffix (uppercase in popup):
-//     m = month (月), h = hour (小時), d = day (日), w = week (週)
+//   s/m/h/d/w suffix (uppercase in popup):
+//     s = second (秒, must divide 60), m = month (月), h = hour (小時), d = day (日), w = week (週)
 //   Enter → commit, Esc → cancel, Backspace → delete last char
 //   Click outside popup → cancel. No auto-commit.
 // Spec i18n §3.9 — TF unit labels routed through dictionary so the
 // "15 分鐘" / "15 Minute" preview line in the TF popup flips with
 // language. Keys are looked up at render time, not at module-init.
 const TF_UNIT_KEYS = {
+  s: 'dlg.tfSecond',
   m: 'dlg.tfMonth',
   h: 'dlg.tfHour',
   d: 'dlg.tfDay',
   w: 'dlg.tfWeek',
 };
 const NO_SUFFIX_KEY = 'dlg.tfMinute';
+
+// Seconds TFs must divide 60 so every whole minute sits on the grid (the
+// backend falls back to the 1-min bar on its :00 slot where there are no
+// ticks — tick-replay-spec §11.1). Mirrors data_service.VALID_SECONDS.
+const VALID_SECONDS = [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30];
+/** Parse the TF popup buffer → regex-match-like [full, digits, unit] or
+ *  null when the buffer isn't a valid TF ("7s" is rejected here). */
+function _matchTfBuffer(buf) {
+  const m = String(buf || '').match(/^(\d+)([smhdw]?)$/i);
+  if (!m) return null;
+  if (m[2].toLowerCase() === 's' && !VALID_SECONDS.includes(parseInt(m[1], 10))) return null;
+  return m;
+}
 
 const TfInput = {
   buffer: '',                 // raw text e.g. "15h"
@@ -467,7 +549,7 @@ function _syncPaneHighlight() {
 function tfPopupRender() {
   const buf = TfInput.buffer;
   const popup = document.getElementById('tf-popup');
-  const m = buf.match(/^(\d+)([mhdw]?)$/i);
+  const m = _matchTfBuffer(buf);
   let displayText = '', subText = '', invalid = false;
   const t_ = (k) => (window.I18n && window.I18n.t) ? window.I18n.t(k) : k;
   const naLabel = t_('dlg.tfNotApplicable');
@@ -491,7 +573,7 @@ function tfPopupRender() {
   document.getElementById('tf-popup-sub').textContent = subText;
 }
 function tfCommit() {
-  const m = TfInput.buffer.match(/^(\d+)([mhdw]?)$/i);
+  const m = _matchTfBuffer(TfInput.buffer);
   if (m) {
     // Pass buffer as-is: "15" stays "15" (minutes), "15m" stays "15m" (month)
     const tf = (m[1] + (m[2] || '').toLowerCase());
@@ -523,7 +605,7 @@ function isTfPopupOpen() {
 //                       the popup's renderer handles disambiguation)
 //   h = hour, d = day, w = week
 // Map → uppercase display token so the popup buffer renders as "15M", "1H", etc.
-const TF_UNITS = { m: 'M', h: 'H', d: 'D', w: 'W' };
+const TF_UNITS = { s: 'S', m: 'M', h: 'H', d: 'D', w: 'W' };
 
 // Extract digit/unit from event — falls back to physical e.code when IME
 // rewrites e.key to "Process" / unidentified chars.
@@ -535,7 +617,7 @@ function getDigitFromEvent(e) {
 function getUnitFromEvent(e) {
   const lower = (e.key || '').toLowerCase();
   if (TF_UNITS[lower]) return lower;
-  const m = /^Key([MHDW])$/.exec(e.code || '');
+  const m = /^Key([SMHDW])$/.exec(e.code || '');
   return m ? m[1].toLowerCase() : null;
 }
 function isControlKey(e, name) {
@@ -589,7 +671,7 @@ document.addEventListener('keydown', (e) => {
   // Unit suffix
   const unit = getUnitFromEvent(e);
   if (unit) {
-    TfInput.buffer = TfInput.buffer.replace(/[mhdw]$/i, '') + unit;
+    TfInput.buffer = TfInput.buffer.replace(/[smhdw]$/i, '') + unit;
     tfPopupRender();
     e.preventDefault();
     return;

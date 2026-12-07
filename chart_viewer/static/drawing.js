@@ -7183,12 +7183,12 @@ function guessCurrentTfMs() {
     return window.Replay.parseTfMs((window.App && window.App.currentTF) || '15');
   }
   const tf = (window.App && window.App.currentTF) || '15';
-  const m = tf.match(/^(\d+)(min|[mhdw])?$/i);
+  const m = tf.match(/^(\d+)(min|[smhdw])?$/i);
   if (!m) return 60000;
   const n = parseInt(m[1], 10);
   const unit = (m[2] || 'min').toLowerCase();
   return n * ({
-    min: 60000, m: 30 * 86400000, h: 3600000, d: 86400000, w: 7 * 86400000,
+    s: 1000, min: 60000, m: 30 * 86400000, h: 3600000, d: 86400000, w: 7 * 86400000,
   }[unit] || 60000);
 }
 
@@ -8656,6 +8656,7 @@ function refreshObjectTree() {
   const indList = Array.isArray(indicators) ? indicators : Object.values(indicators).flat();
   for (const ind of indList) {
     if (!ind) continue;
+    if (ind.name === 'CvFallbackShade') continue;   // internal seconds-TF shading (app.js)
     list.appendChild(makeIndicatorRow(ind));
   }
 

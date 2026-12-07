@@ -199,13 +199,14 @@ function isPlaceholderBar(bar) {
 }
 
 // ---- Helpers ----
-// TF convention: no suffix / "min" = minutes; m = month; h = hour; d = day; w = week.
+// TF convention: no suffix / "min" = minutes; s = second; m = month; h = hour; d = day; w = week.
 function parseTfMs(tf) {
-  const m = tf.match(/^(\d+)(min|[mhdw])?$/i);
+  const m = String(tf).match(/^(\d+)(min|[smhdw])?$/i);
   if (!m) return 60000;
   const n = parseInt(m[1], 10);
   const unit = (m[2] || 'min').toLowerCase();
   const unitMs = {
+    s:   1000,
     min: 60000,
     m:   30 * 86400000,   // 1 month ≈ 30 days (approximation for UI math)
     h:   3600000,
@@ -560,7 +561,10 @@ function _finestPaneMs() {
  *  syncSubTfOptions already enforced). With no panes open, this
  *  degrades to "prefer displayTf itself, else finest" — the previous
  *  default behavior. */
+function _isSecondsTf(tf) { return /^\d+s$/i.test(String(tf || '')); }
+
 function _autoPickSubTf(displayTf) {
+  if (_isSecondsTf(displayTf)) return displayTf;   // see syncSubTfOptions
   const dispMs = parseTfMs(displayTf);
   const paneMs = _finestPaneMs();
   const targetMs = paneMs != null ? Math.min(paneMs, dispMs) : dispMs;
@@ -604,6 +608,18 @@ function syncSubTfOptions(displayTf) {
   const dispMs = parseTfMs(displayTf);
   const autoPick = _autoPickSubTf(displayTf);
   sel.innerHTML = '';
+  // Seconds display TF (spec §11.3): every candidate in ALL_SUB_TFS is
+  // coarser than the display bar, and stepping 1-min sub-bars would stamp
+  // each minute onto the next seconds slot. The only valid driver is the
+  // display TF itself (its fallback minutes already sit on their own slot).
+  if (_isSecondsTf(displayTf)) {
+    const opt = document.createElement('option');
+    opt.value = displayTf;
+    opt.textContent = formatSubTfLabel(displayTf);
+    opt.selected = true;
+    sel.appendChild(opt);
+    return;
+  }
   for (const tf of ALL_SUB_TFS) {
     if (parseTfMs(tf) > dispMs) continue;
     const opt = document.createElement('option');
@@ -1020,6 +1036,7 @@ function tick() {
       open: sub.open, high: sub.high, low: sub.low,
       close: sub.close, volume: sub.volume,
     };
+    if (sub.fb != null) newBar.fb = sub.fb;   // seconds-TF fallback shading (app.js)
     Replay.displayBars[Replay.cursorBarIdx] = newBar;
     Replay.inProgressBar = newBar;
     // Maintain LOOKAHEAD: push one more placeholder at the end. Reuse the
@@ -1055,6 +1072,7 @@ function tick() {
       curBar.low  = sub.low;
       curBar.close = sub.close;
       curBar.volume = sub.volume;
+      if (sub.fb != null) curBar.fb = sub.fb;
       delete curBar._placeholder;
     } else {
       curBar.high = Math.max(curBar.high, sub.high);
@@ -2352,7 +2370,8 @@ function _dpNav(dir) {
 function _buildTimeMenu() {
   const menu = document.getElementById('rdp-time-menu'); if (!menu) return;
   menu.innerHTML = '';
-  let stepMin = Math.round(parseTfMs(window.App.currentTF) / 60000);
+  // Seconds TFs (spec §11) round to 0 min → clamp to a 1-minute picker.
+  let stepMin = Math.max(1, Math.round(parseTfMs(window.App.currentTF) / 60000));
   if (!(stepMin > 0) || stepMin >= 1440) stepMin = 1440;
   const times = stepMin >= 1440 ? ['00:00'] : [];
   if (stepMin < 1440) for (let m = 0; m < 1440; m += stepMin) times.push(_pad2(Math.floor(m / 60)) + ':' + _pad2(m % 60));

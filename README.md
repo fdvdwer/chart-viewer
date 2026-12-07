@@ -75,6 +75,32 @@ Date,Time,Open,High,Low,Close,Volume
 - Timestamps in Eastern Time (handles DST + day/week/month resample
   boundaries correctly)
 - Volume optional but recommended (powers volume profile, sim engine)
+- The `Time` of each bar is its **end** minute: the bar labelled `09:31`
+  holds the trades from `09:30:00` to `09:30:59`
+
+### Optional: tick files for seconds timeframes (`30S`, `5S`, …)
+
+Type a number plus `S` into the timeframe box (e.g. `30` `S` Enter) to get
+seconds bars. Only divisors of 60 are accepted (1, 2, 3, 4, 5, 6, 10, 12,
+15, 20, 30). For trading days where you supply tick files, the bars are
+built from the ticks; on every other day the chart keeps the 1-minute bar
+on its whole-minute slot and shades that stretch, so you can see where the
+seconds view is really 1-minute data.
+
+```
+market_data/ticks/<SYMBOL>/<YYYY-MM-DD>.csv      # one file per trading day
+
+ts,price,volume,tick_type
+2025-01-02 09:30:00.021000,21100.50,3,1
+2025-01-02 09:30:00.140000,21100.75,1,2
+```
+
+- `ts`: the same clock as your 1-minute file, to the microsecond, no zone
+- One file per **trading day**; a night session belongs to the next
+  trading day's file
+- `tick_type` is optional and unused for now (0 / 1 / 2)
+- Ticks must add up to your 1-minute bars: the ticks from `09:30:00` to
+  `09:30:59` are the bar your 1-minute file labels `09:31`
 
 ## Stack
 
