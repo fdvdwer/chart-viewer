@@ -2602,6 +2602,25 @@ function registerOverlays() {
 
   // Given the two line endpoints and a text that sits ON the line (vPos='inside'),
   // return 0-2 line segments so the line doesn't pass through the text's glyphs.
+  // A label longer than the line is cut to fit with a trailing "…"; the full
+  // text shows again once the line is long enough (or in the settings panel).
+  function fitTrendlineText(p1, p2, textState) {
+    const t = { ...DEFAULT_TEXT_STATE, ...(textState || {}) };
+    if (!t.content) return textState;
+    const avail = Math.hypot(p2.x - p1.x, p2.y - p1.y) - 2 * 8;
+    const ctx = _textMeasureCtx();
+    ctx.font = `${t.italic ? 'italic ' : ''}${t.bold ? 900 : 400} ${t.size}px "Noto Sans SC", sans-serif`;
+    const flat = t.content.replace(/\r?\n/g, ' ');
+    if (ctx.measureText(flat).width <= avail) return textState;
+    const chars = Array.from(flat);
+    let lo = 0, hi = chars.length - 1;           // longest prefix that fits with "…"
+    while (lo < hi) {
+      const m = (lo + hi + 1) >> 1;
+      if (ctx.measureText(chars.slice(0, m).join('') + '…').width <= avail) lo = m; else hi = m - 1;
+    }
+    return { ...textState, content: lo > 0 ? chars.slice(0, lo).join('').trimEnd() + '…' : '…' };
+  }
+
   function breakTrendlineAroundText(p1, p2, textState, lineStyles) {
     const t = { ...DEFAULT_TEXT_STATE, ...(textState || {}) };
     const pL = p1.x <= p2.x ? p1 : p2;
@@ -2734,13 +2753,14 @@ function registerOverlays() {
     createPointFigures: ({ coordinates, overlay }) => {
       if (coordinates.length < 2) return [];
       const lineStyles = (overlay.styles && overlay.styles.line) || {};
-      const textState = overlay.extendData && overlay.extendData.text;
+      const textState0 = overlay.extendData && overlay.extendData.text;
       const isSelected = Drawing.selectedOverlay && Drawing.selectedOverlay.id === overlay.id;
       // Either hit-test counts: KLineChart's own hover OR our wider custom one.
       const isHovered = _hoveredOverlayId === overlay.id || _trendlineHoverId === overlay.id;
       const isDragging = _overlayDrag || !!_rectDrag;
       const isDrawing = Drawing.drawingId === overlay.id;
       const isEditing = _trendEditingId === overlay.id;
+      const textState = isEditing ? textState0 : fitTrendlineText(coordinates[0], coordinates[1], textState0);
 
       // Decide whether a text sits ON the line (and therefore should split the
       // line into two segments so glyphs aren't crossed by a stroke). Suppress
@@ -7923,6 +7943,13 @@ function snapshotPanelAsTemplate() {
   if (bucket === 'rectangle_snap' || bucket === 'trendline_snap') {
     snap.text = { ...st.text, color: { ...st.text.color } };
   }
+  // End arrows (trendline + curve) and curve tangent extensions: saved when
+  // their row is shown for this overlay, so a "trendline as arrow" template
+  // keeps its arrowheads.
+  const _row = id => { const r = document.getElementById(id); return r && !r.classList.contains('hidden'); };
+  const _on = id => { const b = document.getElementById(id); return !!(b && b.classList.contains('active')); };
+  if (_row('sp-row-curve-arrow')) snap.arrow = { left: _on('sp-curve-arrow-left'), right: _on('sp-curve-arrow-right') };
+  if (_row('sp-row-curve-extend')) snap.extend = { left: _on('sp-curve-extend-left'), right: _on('sp-curve-extend-right') };
   return snap;
 }
 
@@ -7940,6 +7967,9 @@ function applyTemplateToPanel(tpl) {
     b.classList.toggle('active', b.dataset.style === tpl.lineStyle);
   });
   if (tpl.text) loadTextIntoPanel(tpl.text);
+  const _set = (id, v) => { const b = document.getElementById(id); if (b) b.classList.toggle('active', !!v); };
+  if (tpl.arrow) { _set('sp-curve-arrow-left', tpl.arrow.left); _set('sp-curve-arrow-right', tpl.arrow.right); }
+  if (tpl.extend) { _set('sp-curve-extend-left', tpl.extend.left); _set('sp-curve-extend-right', tpl.extend.right); }
   applyLive();
 }
 
