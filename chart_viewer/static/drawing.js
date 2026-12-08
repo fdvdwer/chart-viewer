@@ -2800,6 +2800,21 @@ function registerOverlays() {
               color: ghostColor, hAlign: 'center', vPos: 'inside' }));
         }
       }
+      // Optional arrowheads (extendData.arrow = { left, right }: left = the
+      // first-drawn point, right = the second), so a trendline doubles as an
+      // arrow. Same head geometry as the curve tool.
+      const ar = overlay.extendData && overlay.extendData.arrow;
+      if (ar && (ar.left || ar.right)) {
+        const a = coordinates[0], b = coordinates[1];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        if (len > 0) {
+          const ux = (b.x - a.x) / len, uy = (b.y - a.y) / len;
+          const aSize = Math.max((lineStyles.size || 1) * 3 + 5, 9);
+          const aStyle = { style: 'fill', color: lineStyles.color || '#2962ff' };
+          if (ar.right) figs.push({ type: 'polygon', attrs: { coordinates: _curveArrowHead(b.x, b.y, ux, uy, aSize) }, styles: aStyle });
+          if (ar.left) figs.push({ type: 'polygon', attrs: { coordinates: _curveArrowHead(a.x, a.y, -ux, -uy, aSize) }, styles: aStyle });
+        }
+      }
       // Selection handles at both endpoints so a tree-click shows the trendline
       // as selected (KLineChart's default handles only appear on a canvas click).
       if (isSelected) figs.push(..._selectionHandleFigures([coordinates[0], coordinates[1]]));
@@ -8194,8 +8209,15 @@ function showSettings(overlay, titleText) {
   // Curve-only: end arrows + tangent extensions (extendData.curve). Toggle the
   // rows' visibility every open so they never leak onto a line/rect/measure.
   const isCurve = overlay.name === 'curve_snap';
-  document.getElementById('sp-row-curve-arrow').classList.toggle('hidden', !isCurve);
+  // The arrow row is shared with the trendline (extendData.arrow).
+  const isTrendLine = overlay.name === 'trendline_snap';
+  document.getElementById('sp-row-curve-arrow').classList.toggle('hidden', !(isCurve || isTrendLine));
   document.getElementById('sp-row-curve-extend').classList.toggle('hidden', !isCurve);
+  if (isTrendLine) {
+    const ad = (overlay.extendData && overlay.extendData.arrow) || {};
+    document.getElementById('sp-curve-arrow-left').classList.toggle('active', !!ad.left);
+    document.getElementById('sp-curve-arrow-right').classList.toggle('active', !!ad.right);
+  }
   if (isCurve) {
     const cd = (overlay.extendData && overlay.extendData.curve) || {};
     document.getElementById('sp-curve-arrow-left').classList.toggle('active', !!cd.arrowLeft);
@@ -8408,6 +8430,10 @@ function applyLive() {
   // Rectangles, trendlines, and measure_snap all support text labels.
   if (ov.name === 'rectangle_snap' || ov.name === 'trendline_snap' || ov.name === 'measure_snap') {
     patch.extendData = { ...(ov.extendData || {}), text: st.text };
+    if (ov.name === 'trendline_snap') {
+      const on = (id) => { const b = document.getElementById(id); return !!(b && b.classList.contains('active')); };
+      patch.extendData.arrow = { left: on('sp-curve-arrow-left'), right: on('sp-curve-arrow-right') };
+    }
     if (ov.name === 'measure_snap') {
       // Read the 框線 checkbox into extendData so createPointFigures picks it up.
       const cb = document.getElementById('sp-border-enabled');
