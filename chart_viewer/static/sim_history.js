@@ -131,6 +131,8 @@
       const close = this.el.querySelector('.sim-history-close');
       if (close) close.addEventListener('click', () => this.close());
 
+      this._initResize();
+
       // Subscribe to active-branch changes so the table re-filters
       // immediately when user switches branches.
       if (window.BranchEngine && window.BranchEngine.on) {
@@ -205,9 +207,103 @@
       if (miniVisible) {
         miniPanel.style.height = '33vh';
         this.el.style.height   = '33vh';
+      } else if (this._maximized) {
+        this.el.style.height = `${this._maxHeight()}px`;
+      } else if (this._userHeight) {
+        this.el.style.height = `${this._userHeight}px`;   // user-dragged height
       } else {
         this.el.style.height = '';   // CSS default
       }
+    },
+
+    /** Drag-to-resize (grip on the drawer's top edge) + a maximize toggle
+     *  in the header. The dragged height persists in localStorage. CSS
+     *  min/max-height are lifted so the drawer can grow past 60vh; the
+     *  chart above always keeps at least MIN_CHART px. */
+    _initResize() {
+      const MIN_H = 120;
+      this._MIN_CHART = 110;
+      try {
+        const v = parseInt(localStorage.getItem('simHistory.height'), 10);
+        if (Number.isFinite(v) && v >= MIN_H) this._userHeight = v;
+      } catch (e) {}
+      this.el.style.position = 'relative';
+      this.el.style.maxHeight = 'none';
+
+      const grip = document.createElement('div');
+      grip.className = 'sim-history-resizer';
+      grip.title = t_('history.resizeTooltip');
+      this.el.prepend(grip);
+      let startY = 0, startH = 0, raf = 0;
+      const onMove = (e) => {
+        const h = Math.max(MIN_H, Math.min(this._maxHeight(), startH + (startY - e.clientY)));
+        this.el.style.height = `${h}px`;
+        this._userHeight = h;
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; this._resizeAllCharts(); });
+      };
+      const onUp = () => {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        document.body.style.cursor = ''; document.body.style.userSelect = '';
+        grip.classList.remove('dragging');
+        try { localStorage.setItem('simHistory.height', String(Math.round(this._userHeight))); } catch (e) {}
+        this._resizeAllCharts();
+      };
+      grip.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        if (this._maximized) this._setMaximized(false);
+        startY = e.clientY; startH = this.el.getBoundingClientRect().height;
+        document.body.style.cursor = 'ns-resize'; document.body.style.userSelect = 'none';
+        grip.classList.add('dragging');
+        document.addEventListener('mousemove', onMove);
+        document.addEventListener('mouseup', onUp);
+      });
+      grip.addEventListener('dblclick', () => this._setMaximized(!this._maximized));
+
+      const maxBtn = document.createElement('button');
+      maxBtn.type = 'button';
+      maxBtn.className = 'sim-history-maximize';
+      this._maxBtn = maxBtn;
+      maxBtn.addEventListener('click', () => this._setMaximized(!this._maximized));
+      const closeBtn = this.el.querySelector('.sim-history-close');
+      if (closeBtn) closeBtn.before(maxBtn); else this.el.querySelector('.sim-history-header').append(maxBtn);
+      this._syncMaxBtn();
+      document.addEventListener('i18n:change', () => {
+        grip.title = t_('history.resizeTooltip'); this._syncMaxBtn();
+      });
+      window.addEventListener('resize', () => {
+        if (this.isOpen && this._maximized) { this._applyThirdsLayout(); this._resizeAllCharts(); }
+      });
+    },
+
+    _maxHeight() {
+      const area = document.getElementById('chart-area');
+      const total = area ? area.clientHeight : window.innerHeight;
+      const mini = document.getElementById('mini-chart-panel');
+      const miniH = (mini && !mini.hidden) ? mini.getBoundingClientRect().height : 0;
+      return Math.max(120, total - miniH - (this._MIN_CHART || 110));
+    },
+
+    _setMaximized(on) {
+      this._maximized = !!on;
+      this._syncMaxBtn();
+      if (!this.isOpen) return;
+      const miniPanel = document.getElementById('mini-chart-panel');
+      const miniVisible = !!(miniPanel && !miniPanel.hidden);
+      if (miniVisible) {   // thirds layout ignores maximize — set it directly
+        this.el.style.height = on ? `${this._maxHeight()}px` : '33vh';
+      } else {
+        this._applyThirdsLayout();
+      }
+      this._resizeAllCharts();
+    },
+
+    _syncMaxBtn() {
+      const b = this._maxBtn; if (!b) return;
+      b.textContent = this._maximized ? '⤡' : '⤢';
+      b.title = t_(this._maximized ? 'history.restoreSize' : 'history.maximize');
+      b.classList.toggle('active', !!this._maximized);
     },
 
     /** Restore the user's pre-open layout. Mini panel goes back to

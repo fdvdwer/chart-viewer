@@ -446,6 +446,9 @@
     // §3.8 history.*
     'history.title':                '交易歷史',
     'history.clear':                '清除',
+    'history.maximize':             '最大化',
+    'history.restoreSize':          '還原大小',
+    'history.resizeTooltip':        '拖曳調整高度（雙擊最大化）',
     'history.clearTooltip':         '清除本分支所有交易',
     'history.download':             '下載',
     'history.downloadTooltip':      '下載交易紀錄為 xlsx',
@@ -1125,6 +1128,9 @@
     // §3.8 history.*
     'history.title':                'Trade History',
     'history.clear':                'Clear',
+    'history.maximize':             'Maximize',
+    'history.restoreSize':          'Restore size',
+    'history.resizeTooltip':        'Drag to resize (double-click to maximize)',
     'history.clearTooltip':         'Clear all trades on this branch',
     'history.download':             'Download',
     'history.downloadTooltip':      'Download trades as XLSX',

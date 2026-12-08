@@ -4582,6 +4582,16 @@ body.branch-bar-select-active #btn-branch-fork {
   color: #d1d4dc;
 }
 #sim-history-panel[hidden] { display: none; }
+.sim-history-resizer {
+  position: absolute; left: 0; right: 0; top: -3px; height: 7px;
+  cursor: ns-resize; z-index: 5;
+}
+.sim-history-resizer:hover, .sim-history-resizer.dragging { background: rgba(41, 98, 255, 0.55); }
+.sim-history-maximize {
+  background: transparent; border: 0; color: #9598a1; cursor: pointer;
+  font-size: 15px; line-height: 1; padding: 4px 6px; border-radius: 4px;
+}
+.sim-history-maximize:hover, .sim-history-maximize.active { color: #d1d4dc; background: #2a2e39; }
 
 .sim-history-header {
   display: flex;
