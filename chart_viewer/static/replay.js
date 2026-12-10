@@ -750,7 +750,18 @@ async function _applySubTf(tf) {
   // so rebuild the partial from the boundary (re-plays < 1 minute).
   if (leavingTick && Number.isFinite(Replay.cursorTimestamp)
       && Replay.cursorTimestamp % unit !== 0) {
+    // applyNewData inside setCursorAtTimestamp snaps the view to the right
+    // edge (all placeholders → "bars vanished"); keep the user's view the
+    // way stepBack's rebuild path does.
+    const vis = Replay.chart.getVisibleRange && Replay.chart.getVisibleRange();
+    const barBefore = Replay.cursorBarIdx;
     await setCursorAtTimestamp(Math.floor(Replay.cursorTimestamp / unit) * unit, { snapView: false });
+    if (vis && Number.isFinite(vis.to)) _setViewRightAt(Replay.chart, vis.to + (Replay.cursorBarIdx - barBefore));
+    // Drop the leftover tick stream (it's stale anyway; the next forward step
+    // refetches 1-min sub-bars) so the status doesn't count ~10^5 ticks.
+    _commitSubBars(null);
+    Replay._subBarsStale = true;
+    updateStatus();
     return;
   }
   // Re-fetch sub-bars using new sub-TF but KEEP cursorTimestamp + inProgressBar
