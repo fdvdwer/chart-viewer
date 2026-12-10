@@ -22,6 +22,7 @@ if not (3, 10) <= sys.version_info < (3, 14):
 import os
 import re
 import json
+import threading
 import time
 import uuid
 import shutil
@@ -284,6 +285,10 @@ async def lifespan(app: FastAPI):
     end = os.environ.get('NQ_DATA_END') or None
     data_service.init_cache(data_dir, start=start, end=end)
     _LAST_ACTIVITY_TS = time.time()
+    # Pre-compute tick coverage (full + built-in day/night sessions) in the
+    # background so the first replay / session switch doesn't wait ~10 s
+    # parsing every tick file.
+    threading.Thread(target=data_service.prewarm_tick_coverage, daemon=True).start()
     watchdog = asyncio.create_task(_idle_watchdog())
     print(f"[server] Ready — http://localhost:8000 (idle timeout {IDLE_TIMEOUT_SEC}s)")
     try:

@@ -634,6 +634,20 @@ def tick_coverage(symbol: str | None = None, session: str | None = None) -> list
             for d, a, b in tick_service.coverage(_data_dir, sym)]
 
 
+def prewarm_tick_coverage(sessions=('', '08:45-13:45', '15:00-05:00')) -> None:
+    """Fill tick_service's per-file span cache for every symbol that has tick
+    files (full + the built-in sessions). Run in a background thread at start."""
+    import tick_service
+    for sym in list(_frames.keys()):
+        if not os.path.isdir(tick_service._sym_dir(_data_dir, sym)):
+            continue
+        for ses in sessions:
+            try:
+                tick_service.coverage(_data_dir, _resolve_symbol(sym, ses or None))
+            except Exception as e:   # never let a warm-up kill the server
+                print(f"[tick] prewarm {sym} {ses!r} failed: {e}")
+
+
 def replay_stream(symbol: str | None, start_ms: int, end_ms: int | None = None,
                   max_items: int = 150000, compact: bool = True,
                   session: str | None = None) -> dict:

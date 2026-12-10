@@ -34,6 +34,7 @@ _lock = threading.Lock()
 _day_cache: "OrderedDict[tuple, pd.DataFrame]" = OrderedDict()
 # symbol -> (dir_mtime, list[(day, first_ms, last_ms)])
 _coverage_cache: dict[str, tuple[float, list[tuple[date, int, int]]]] = {}
+_span_cache: dict[tuple, tuple] = {}   # (symbol, path, mtime, size) -> (first_ms, last_ms) | ()
 
 
 def _sym_dir(data_dir: str, symbol: str) -> str:
@@ -105,18 +106,25 @@ def coverage(data_dir: str | None, symbol: str) -> list[tuple[date, int, int]]:
     hit = _coverage_cache.get(symbol)
     if hit and hit[0] == mt:
         return hit[1]
+    # Per-file span cache: a folder change (e.g. a backfill adding one day
+    # every few seconds) only parses the NEW/changed files — re-reading all
+    # ~100+ days on every bump took 6 s+ and stalled session/replay switches.
     out = []
     for p in sorted(glob.glob(os.path.join(d, "*.csv"))):
         try:
             day = date.fromisoformat(os.path.splitext(os.path.basename(p))[0])
-        except ValueError:
+            st = os.stat(p)
+        except (ValueError, OSError):
             continue
-        df = load_day(data_dir, symbol, day)
-        if df.empty:
-            continue
-        out.append((day,
-                    int(df.index[0].value // 10**6),
-                    int(df.index[-1].value // 10**6)))
+        key = (symbol, p, st.st_mtime, st.st_size)
+        span = _span_cache.get(key)
+        if span is None:
+            df = load_day(data_dir, symbol, day)
+            span = None if df.empty else (int(df.index[0].value // 10**6),
+                                          int(df.index[-1].value // 10**6))
+            _span_cache[key] = span or ()
+        if span:
+            out.append((day, span[0], span[1]))
     _coverage_cache[symbol] = (mt, out)
     return out
 
