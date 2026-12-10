@@ -432,15 +432,94 @@ def discover_and_load_new(
     return {'added': sorted(added), 'removed': removed, 'symbols': sorted(_frames.keys())}
 
 
-def _resolve_symbol(symbol: str | None) -> str:
-    """Validate or default the symbol argument."""
+def _resolve_symbol(symbol: str | None, session: str | None = None) -> str:
+    """Validate or default the symbol argument. With a trading-session spec
+    (see parse_session) the result is a session key `SYMBOL@HH:MM-HH:MM,...`
+    that _frame() / tick_service resolve to the filtered view."""
     if symbol is None:
         if _default_symbol is None:
             raise RuntimeError("data not loaded — call init_cache() first")
-        return _default_symbol
+        symbol = _default_symbol
     if symbol not in _frames:
         raise KeyError(f"Unknown symbol: {symbol!r} (have: {sorted(_frames.keys())})")
-    return symbol
+    spec = normalize_session(session)
+    return f"{symbol}@{spec}" if spec else symbol
+
+
+# ---- Trading-session filter ------------------------------------------------
+# A session spec is one or more exchange wall-clock ranges "HH:MM-HH:MM"
+# (comma-separated; a range may wrap past midnight, e.g. 15:00-05:00).
+# 1-min bars are labeled by their END minute, so a bar belongs to a range
+# [open, close) when open < label <= close (mod 24h). Ticks use the same rule
+# on their bar label (tick_service: chart time floored to the minute).
+_SESSION_RANGE = re.compile(r'^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$')
+
+
+def parse_session(spec: str | None) -> list[tuple[int, int]] | None:
+    """'08:45-13:45,15:00-05:00' → [(525, 825), (900, 300)] (minutes of
+    day). None / '' / 'full' → None (no filter). ValueError if malformed."""
+    if not spec or spec.strip().lower() in ('full', 'all'):
+        return None
+    out = []
+    for part in spec.replace(' ', '').split(','):
+        if not part:
+            continue
+        m = _SESSION_RANGE.match(part)
+        if not m:
+            raise ValueError(f"bad session range {part!r} (want HH:MM-HH:MM)")
+        h1, m1, h2, m2 = map(int, m.groups())
+        if h1 > 24 or h2 > 24 or m1 > 59 or m2 > 59:
+            raise ValueError(f"bad session time in {part!r}")
+        a, b = (h1 * 60 + m1) % 1440, (h2 * 60 + m2) % 1440
+        if a == b:
+            raise ValueError(f"empty session range {part!r}")
+        out.append((a, b))
+    return out or None
+
+
+def normalize_session(spec: str | None) -> str | None:
+    r = parse_session(spec)
+    if not r:
+        return None
+    return ','.join(f"{a // 60:02d}:{a % 60:02d}-{b // 60:02d}:{b % 60:02d}" for a, b in r)
+
+
+def session_label_mask(label_minutes: np.ndarray, ranges: list[tuple[int, int]]) -> np.ndarray:
+    """True where a bar label (minute of day) falls in (open, close]."""
+    lab = np.asarray(label_minutes) % 1440
+    keep = np.zeros(lab.shape, dtype=bool)
+    for a, b in ranges:
+        if a < b:
+            keep |= (lab > a) & (lab <= b)
+        else:                                   # wraps past midnight
+            keep |= (lab > a) | (lab <= b)
+    return keep
+
+
+def split_session_key(key: str) -> tuple[str, list[tuple[int, int]] | None]:
+    if '@' in key:
+        base, spec = key.split('@', 1)
+        return base, parse_session(spec)
+    return key, None
+
+
+_session_cache: dict[str, tuple[int, pd.DataFrame]] = {}
+
+
+def _frame(key: str) -> pd.DataFrame:
+    """1-min frame for a symbol or session key (filtered view cached per
+    base frame object, so a reload/rescan invalidates it)."""
+    base, ranges = split_session_key(key)
+    df = _frames[base]
+    if not ranges:
+        return df
+    hit = _session_cache.get(key)
+    if hit and hit[0] == id(df):
+        return hit[1]
+    et = df.index.tz_convert('US/Eastern')
+    out = df[session_label_mask(et.hour * 60 + et.minute, ranges)]
+    _session_cache[key] = (id(df), out)
+    return out
 
 
 def get_ohlcv(
@@ -450,6 +529,7 @@ def get_ohlcv(
     end: str | None = None,
     before: int | None = None,     # ms timestamp — return bars with ts < before
     limit: int | None = None,      # return only the LAST N bars after filtering
+    session: str | None = None,    # trading-session filter, see parse_session
 ) -> list[dict]:
     """Return OHLCV in KLineChart format: [{timestamp, open, high, low, close, volume}, ...]
 
@@ -457,8 +537,8 @@ def get_ohlcv(
         before=<ms>   returns bars strictly earlier than this timestamp
         limit=N       returns only the most recent N bars after date/before filters
     """
-    sym = _resolve_symbol(symbol)
-    df = _frames[sym]
+    sym = _resolve_symbol(symbol, session)
+    df = _frame(sym)
     if start:
         df = df[df.index >= pd.Timestamp(start, tz='UTC')]
     if end:
@@ -546,16 +626,17 @@ def _seconds_frame(sym: str, df1: pd.DataFrame, secs: int, *, start=None,
     return out
 
 
-def tick_coverage(symbol: str | None = None) -> list[dict]:
+def tick_coverage(symbol: str | None = None, session: str | None = None) -> list[dict]:
     """Trading days that have a tick file, with their chart-time span."""
     import tick_service
-    sym = _resolve_symbol(symbol)
+    sym = _resolve_symbol(symbol, session)
     return [{'day': d.isoformat(), 'start': a, 'end': b}
             for d, a, b in tick_service.coverage(_data_dir, sym)]
 
 
 def replay_stream(symbol: str | None, start_ms: int, end_ms: int | None = None,
-                  max_items: int = 150000, compact: bool = True) -> dict:
+                  max_items: int = 150000, compact: bool = True,
+                  session: str | None = None) -> dict:
     """Replay driver stream (tick-replay-spec §4): every tick on trading days
     that have a tick file, the 1-min bar everywhere else, merged in time
     order from `start_ms` (inclusive) to `end_ms` (inclusive).
@@ -570,8 +651,8 @@ def replay_stream(symbol: str | None, start_ms: int, end_ms: int | None = None,
     next request can simply start at `truncated_at` (inclusive).
     """
     import tick_service
-    sym = _resolve_symbol(symbol)
-    df1 = _frames[sym]
+    sym = _resolve_symbol(symbol, session)
+    df1 = _frame(sym)
     lo = pd.Timestamp(int(start_ms), unit='ms', tz='UTC')
     df1 = df1[df1.index >= lo]
     if end_ms is not None:

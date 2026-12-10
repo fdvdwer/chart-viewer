@@ -306,6 +306,7 @@
     const barsByTf = {};
     await Promise.all((p.degrees || DEFAULTS.degrees).map(async (tf) => {
       const q = new URLSearchParams({ symbol, tf, before: String((asof || 0) + 1), limit: String(o.limit || 4000) });
+      if (window.Sessions) window.Sessions.apply(q, symbol);
       try {
         const r = await fetch('/api/ohlcv?' + q.toString(), { cache: 'no-store' });
         barsByTf[tf] = await r.json();

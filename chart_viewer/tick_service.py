@@ -37,7 +37,8 @@ _coverage_cache: dict[str, tuple[float, list[tuple[date, int, int]]]] = {}
 
 
 def _sym_dir(data_dir: str, symbol: str) -> str:
-    return os.path.join(data_dir, TICK_DIRNAME, symbol)
+    # Session keys ("TXF1@08:45-13:45") read the base symbol's tick folder.
+    return os.path.join(data_dir, TICK_DIRNAME, symbol.split('@', 1)[0])
 
 
 def _day_path(data_dir: str, symbol: str, day: date) -> str:
@@ -46,7 +47,18 @@ def _day_path(data_dir: str, symbol: str, day: date) -> str:
 
 def load_day(data_dir: str, symbol: str, day: date) -> pd.DataFrame:
     """One trading day's ticks indexed by chart-time UTC (ns), columns
-    price/volume. Empty DataFrame if the file is missing."""
+    price/volume. Empty DataFrame if the file is missing. A session key
+    (data_service._resolve_symbol) keeps only that session's prints."""
+    if '@' in symbol:
+        import data_service
+        base, ranges = data_service.split_session_key(symbol)
+        t = load_day(data_dir, base, day)
+        if t.empty or not ranges:
+            return t
+        # chart_ts = wall + 60 s, so a print's bar label is its chart time
+        # floored to the minute — same (open, close] rule as the 1-min bars.
+        et = t.index.tz_convert(ET_TZ)
+        return t[data_service.session_label_mask(et.hour * 60 + et.minute, ranges)]
     path = _day_path(data_dir, symbol, day)
     try:
         st = os.stat(path)

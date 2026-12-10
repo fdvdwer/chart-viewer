@@ -207,6 +207,11 @@
       if (window.IndicatorManager && window.IndicatorManager.onChange) {
         window.IndicatorManager.onChange(() => this._syncAllPaneIndicators());
       }
+      // 全盤/日盤/夜盤 switch (sessions.js): every pane refetches through
+      // App.fetchOHLCV, which now carries the new ?session= filter.
+      window.addEventListener('app:sessionChanged', () => {
+        for (const p of this.panes || []) { p._replayBaseBars = null; this._loadPaneData(p); }
+      });
     },
 
     // ---------- Time-synced scrolling ----------

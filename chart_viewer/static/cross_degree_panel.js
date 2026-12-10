@@ -80,6 +80,7 @@
       const barsByTf = {};
       await Promise.all(PARAMS.degrees.map(async (tf) => {
         const q = new URLSearchParams({ symbol, tf, before: String(endTs), limit: '3000' });
+        if (window.Sessions) window.Sessions.apply(q, symbol);
         try { barsByTf[tf] = await (await fetch('/api/ohlcv?' + q.toString(), { cache: 'no-store' })).json(); }
         catch (e) { barsByTf[tf] = []; }
       }));

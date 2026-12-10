@@ -215,6 +215,7 @@ async function fetchOHLCV(tf, opts = {}) {
   if (opts.end) params.set('end', opts.end);
   if (opts.before) params.set('before', String(opts.before));
   if (opts.limit) params.set('limit', String(opts.limit));
+  if (window.Sessions) window.Sessions.apply(params, symbol);   // 日盤/夜盤 filter
   const r = await fetch(`/api/ohlcv?${params}`);
   if (!r.ok) throw new Error(`fetch /api/ohlcv failed: ${r.status}`);
   return r.json();

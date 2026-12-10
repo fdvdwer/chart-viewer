@@ -295,27 +295,35 @@ async function fetchSubBars(tf, startMs, endMs) {
   // timestamps don't line up, making tick() / stepBack() silently no-op.
   const symbol = window.App && window.App.currentSymbol;
   if (symbol) params.set('symbol', symbol);
+  if (window.Sessions) window.Sessions.apply(params, symbol);
   const r = await fetch(`/api/ohlcv?${params}`);
   if (!r.ok) throw new Error('sub-bar fetch failed');
   return r.json();
 }
 
 // ---- Tick stream loading ----
-// Trading days with a tick file, per symbol: [{day, start, end}]. Fetched
-// once per symbol per page load (enough to enable/disable the 逐筆 option).
+// Trading days with a tick file, per symbol (+ session view): [{day, start,
+// end}]. Fetched once per key per page load (enough to enable/disable 逐筆).
 const _tickCoverage = {};
+function _covKey(symbol) {
+  const s = window.Sessions ? window.Sessions.param(symbol) : '';
+  return s ? `${symbol}@${s}` : symbol;
+}
 async function _ensureTickCoverage(symbol) {
   symbol = symbol || (window.App && window.App.currentSymbol);
-  if (!symbol || _tickCoverage[symbol]) return _tickCoverage[symbol] || [];
+  const key = symbol && _covKey(symbol);
+  if (!symbol || _tickCoverage[key]) return _tickCoverage[key] || [];
   try {
-    const r = await fetch(`/api/tick_coverage?symbol=${encodeURIComponent(symbol)}`);
-    _tickCoverage[symbol] = r.ok ? await r.json() : [];
-  } catch (e) { _tickCoverage[symbol] = []; }
-  return _tickCoverage[symbol];
+    const q = new URLSearchParams({ symbol });
+    if (window.Sessions) window.Sessions.apply(q, symbol);
+    const r = await fetch(`/api/tick_coverage?${q}`);
+    _tickCoverage[key] = r.ok ? await r.json() : [];
+  } catch (e) { _tickCoverage[key] = []; }
+  return _tickCoverage[key];
 }
 function _hasTickData() {
   const sym = window.App && window.App.currentSymbol;
-  const c = sym && _tickCoverage[sym];
+  const c = sym && _tickCoverage[_covKey(sym)];
   return !!(c && c.length);
 }
 
@@ -329,6 +337,7 @@ async function _fetchTickStream(startMs, endMs) {
   if (Number.isFinite(endMs)) params.set('end', String(Math.round(endMs)));
   const symbol = window.App && window.App.currentSymbol;
   if (symbol) params.set('symbol', symbol);
+  if (window.Sessions) window.Sessions.apply(params, symbol);
   const r = await fetch(`/api/replay_stream?${params}`);
   if (!r.ok) throw new Error('tick stream fetch failed');
   const d = await r.json();
@@ -955,6 +964,10 @@ async function setCursorAtBarIdx(displayBarIdx) {
 // cursor (a timestamp) onto the new TF's bars and re-apply the truncated view.
 async function onTFChanged() {
   if (!Replay.active || !window.App) return;
+  // A session switch (sessions.js) reloads through here too; its tick
+  // coverage is keyed per session and must be known before the 逐筆 option
+  // is re-synced, or tick mode silently drops to 1-min steps.
+  await _ensureTickCoverage(window.App.currentSymbol);
   Replay.baseBars = window.App.currentBars.slice();
   Replay.displayTfMs = parseTfMs(window.App.currentTF);
   const wasTick = Replay.subTf === 'tick';
@@ -1405,8 +1418,8 @@ function _afterAdvance(_visBefore, added, batched, lastTs) {
  *  the danger-zone check before showing the fork-or-discard modal so
  *  we know what cutoff to feed it. Returns the predicted cursor
  *  timestamp, or null if we can't determine it. */
-function _predictPostStepCursorTs() {
-  if (_isTickMode()) return _tickStepBackTarget();
+function _predictPostStepCursorTs(byMinute) {
+  if (_isTickMode() && (byMinute || !Replay.tickHistory.length)) return _tickStepBackTarget();
   if (Replay.tickHistory && Replay.tickHistory.length > 0) {
     return Replay.tickHistory[Replay.tickHistory.length - 1].cursorTimestamp;
   }
@@ -1561,8 +1574,9 @@ function _popHistoryOne() {
   }
 }
 
-async function stepBack() {
+async function stepBack(byMinute) {
   if (!Replay.active) return;
+  byMinute = byMinute === true;
   pause();
 
   // branching-replay-spec §3.1 (Phase 3) — if any trades exist on the
@@ -1573,7 +1587,7 @@ async function stepBack() {
   // Predict the post-step cursor without mutating state. The new
   // cursor is whatever the most-recent tickHistory entry's
   // `cursorTimestamp` was, OR (slow path) cursor − subTfMs.
-  const newCursorTs = _predictPostStepCursorTs();
+  const newCursorTs = _predictPostStepCursorTs(byMinute);
   if (Number.isFinite(newCursorTs)) {
     const trades = _tradesAfterCutoff(newCursorTs);
     if (trades.length > 0) {
@@ -1596,7 +1610,10 @@ async function stepBack() {
   // Tick mode: `,` rewinds to the previous step boundary (spec §5.4) —
   // pop every print at/after it from tickHistory; if the history runs out
   // first (trimmed, or a fresh pick), rebuild from that boundary instead.
-  const tickTarget = _isTickMode() ? _tickStepBackTarget() : null;
+  // `,` = one print back (pop one history entry); `<` (Shift+,) = to the
+  // previous minute boundary. With no history left, `,` also falls back to
+  // the boundary rebuild.
+  const tickTarget = (_isTickMode() && (byMinute || !Replay.tickHistory.length)) ? _tickStepBackTarget() : null;
   const canPop = Replay.tickHistory.length && (tickTarget == null || (() => {
     const top = Replay.tickHistory[Replay.tickHistory.length - 1];
     const sub = Replay.subBars[top.cursorIdx];
@@ -1894,15 +1911,22 @@ function jumpToEnd() {
   while (Replay.cursorIdx < Replay.subBars.length) tick();
 }
 
-/** `.` in tick mode: play every print up to the next step boundary (one
- *  minute, or one display bar on seconds charts), redrawing once. Waits for
- *  the next stream chunk when the current one runs out mid-step. */
+/** Tick mode step forward. `.` plays ONE print; `>` (Shift+.) plays every
+ *  print up to the next step boundary (one minute, or one display bar on
+ *  seconds charts), redrawing once. Waits for the next stream chunk when
+ *  the current one runs out mid-step. */
 let _tickStepBusy = false;
-async function _stepForwardTick() {
+async function _stepForwardTick(byMinute) {
   if (_tickStepBusy) return;
   _tickStepBusy = true;
   try {
     await ensureSubBarsReady();
+    if (!byMinute) {
+      // `.` = one trade print: the bar grows tick by tick.
+      if (Replay.cursorIdx >= Replay.subBars.length && _streamHasMore()) await _maybePrefetch(true);
+      if (Replay.active && _isTickMode()) _runTicks(() => true, 1);
+      return;
+    }
     const first = Replay.subBars[Replay.cursorIdx];
     if (!first) return;
     const unit = _tickStepMs();
@@ -1919,14 +1943,15 @@ async function _stepForwardTick() {
 }
 
 /** Tick-mode play frame: advance the simulated market clock by real elapsed
- *  time × speed (speed N = N market minutes per real second) and play every
+ *  time × speed (speed N = N× real time: 1 real second = N market seconds,
+ *  so 60x ≈ one 1-min bar per second) and play every
  *  item up to it (spec §6). */
 function _tickClockFrame() {
   if (!Replay.playing || !Replay.active) return;
   const now = performance.now();
   const dt = Math.min(250, now - (Replay._clockLast || now));
   Replay._clockLast = now;
-  Replay._simNow += dt * Replay.speed * 60;     // speed × 60000 market-ms per 1000 real-ms
+  Replay._simNow += dt * Replay.speed;          // speed N = N× real time (1 real s = N market s)
   if (Replay.cursorIdx >= Replay.subBars.length) {
     if (_streamHasMore()) {
       // Starved: hold the clock at the last print until the chunk lands.
@@ -1951,6 +1976,56 @@ function _tickClockFrame() {
     // Fast tape: let the clock lag instead of stalling the UI.
     if (n >= MAX_TICKS_PER_FRAME) Replay._simNow = Replay._lastPlayedTs;
   }
+}
+
+// ---- Bar-close countdown (tick mode) ------------------------------------
+// MultiCharts-style "time left in this bar" tag under the last-price label
+// on the price axis. Market "now" = the play clock while playing, else the
+// last played print (or the cursor when no print of this bar is played).
+let _cdEl = null, _cdTimer = null;
+function _fmtCountdown(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  const p2 = n => String(n).padStart(2, '0');
+  return h ? `${h}:${p2(m)}:${p2(ss)}` : `${p2(m)}:${p2(ss)}`;
+}
+function _updateBarCountdown() {
+  const chart = Replay.chart;
+  const bar = Replay.active && _isTickMode() && Replay.displayBars[Replay.cursorBarIdx];
+  if (!bar || isPlaceholderBar(bar) || !chart || !Number.isFinite(Replay.displayTfMs)) {
+    if (_cdEl) _cdEl.style.display = 'none';
+    return;
+  }
+  if (!_cdEl) {
+    const host = document.getElementById('chart');
+    if (!host) return;
+    _cdEl = document.createElement('div');
+    _cdEl.id = 'rep-bar-countdown';
+    _cdEl.style.cssText = 'position:absolute;z-index:5;pointer-events:none;color:#fff;'
+      + 'font:11px "Helvetica Neue",Arial,sans-serif;padding:1px 4px;border-radius:2px;white-space:nowrap;';
+    host.appendChild(_cdEl);
+  }
+  const last = Replay.subBars[Replay.cursorIdx - 1];
+  let now = last ? last.timestamp : Replay.cursorTimestamp;
+  if (Replay.playing && Number.isFinite(Replay._simNow)) now = Math.max(now, Replay._simNow);
+  const end = bar.timestamp + Replay.displayTfMs;
+  if (!Number.isFinite(now) || now < bar.timestamp) now = bar.timestamp;
+  let y, ax;
+  try {
+    y = chart.convertToPixel({ value: bar.close }, { paneId: 'candle_pane' }).y;
+    ax = chart.getSize('candle_pane', 'yAxis');
+  } catch (e) { return; }
+  if (!ax || !Number.isFinite(y) || y < 0 || y > ax.height) { _cdEl.style.display = 'none'; return; }
+  const st = chart.getStyles().candle.priceMark.last;
+  _cdEl.style.background = bar.close > bar.open ? st.upColor : bar.close < bar.open ? st.downColor : st.noChangeColor;
+  _cdEl.textContent = _fmtCountdown(end - now);
+  _cdEl.style.left = (ax.left + 1) + 'px';
+  _cdEl.style.top = (ax.top + y + 11) + 'px';
+  _cdEl.style.display = '';
+}
+function _startBarCountdown() {
+  if (_cdTimer) return;
+  _cdTimer = setInterval(_updateBarCountdown, 100);
 }
 
 // Lock / unlock chart horizontal pan for the duration of playback.
@@ -2521,6 +2596,7 @@ async function _fetchBarsWindow(tf, params) {
   const p = new URLSearchParams({ tf, ...params });
   const symbol = window.App && window.App.currentSymbol;
   if (symbol) p.set('symbol', symbol);
+  if (window.Sessions) window.Sessions.apply(p, symbol);
   const r = await fetch(`/api/ohlcv?${p}`);
   if (!r.ok) throw new Error('bar window fetch failed');
   return r.json();
@@ -2837,6 +2913,7 @@ async function jumpToFirstAvailable() {
 // ---- Init ----
 function init(chart) {
   Replay.chart = chart;
+  _startBarCountdown();   // bar-close countdown tag (tick mode only; hides itself otherwise)
 
   document.getElementById('btn-replay').addEventListener('click', () => {
     if (Replay.active) exitReplay();
@@ -2895,7 +2972,7 @@ function init(chart) {
   });
 
   document.getElementById('rep-play').addEventListener('click', togglePlay);
-  document.getElementById('rep-step-back').addEventListener('click', stepBack);
+  document.getElementById('rep-step-back').addEventListener('click', () => stepBack(false));
   document.getElementById('rep-step').addEventListener('click', async () => {
     if (_isTickMode()) { await _stepForwardTick(); return; }
     await ensureSubBarsReady();
@@ -2971,11 +3048,11 @@ function init(chart) {
     // Arrow keys are left to KLineChart for panning.
     if (Replay.active && !e.ctrlKey && !e.altKey && !e.metaKey) {
       if (e.key === '.' || e.key === '>' || e.code === 'Period') {
-        if (_isTickMode()) _stepForwardTick();
+        if (_isTickMode()) _stepForwardTick(e.shiftKey || e.key === '>');
         else (async () => { await ensureSubBarsReady(); tick(); })();
         e.preventDefault();
       } else if (e.key === ',' || e.key === '<' || e.code === 'Comma') {
-        stepBack();
+        stepBack(e.shiftKey || e.key === '<');
         e.preventDefault();
       }
     }

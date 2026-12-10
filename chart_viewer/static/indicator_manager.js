@@ -385,6 +385,9 @@
     if (window.SpanStructure)             registerType(window.SpanStructure);
     if (window.BreakMarker)               registerType(window.BreakMarker);
     if (window.ZhongshuIndicator)         registerType(window.ZhongshuIndicator);
+    if (window.MAIndicator)               registerType(window.MAIndicator);
+    if (window.KeltnerIndicator)          registerType(window.KeltnerIndicator);
+    if (window.BollingerIndicator)        registerType(window.BollingerIndicator);
 
     // Restore active list from config.
     await _loadFromConfig();

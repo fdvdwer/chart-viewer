@@ -425,12 +425,16 @@ def api_ohlcv(
     end: str | None = Query(None, description="ISO date YYYY-MM-DD"),
     before: int | None = Query(None, description="Return bars with ts < this (ms)"),
     limit: int | None = Query(None, description="Return at most the latest N bars"),
+    session: str | None = Query(None, description="Trading-session filter 'HH:MM-HH:MM[,...]' (exchange time); omit = full"),
 ):
     try:
         return data_service.get_ohlcv(
-            tf=tf, symbol=symbol, start=start, end=end, before=before, limit=limit)
+            tf=tf, symbol=symbol, start=start, end=end, before=before, limit=limit,
+            session=session)
     except KeyError as e:
         raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     except ValueError as e:      # e.g. a seconds TF that doesn't divide 60
         raise HTTPException(400, str(e))
     except Exception as e:
@@ -438,12 +442,14 @@ def api_ohlcv(
 
 
 @app.get("/api/tick_coverage")
-def api_tick_coverage(symbol: str | None = Query(None)):
+def api_tick_coverage(symbol: str | None = Query(None), session: str | None = Query(None)):
     """Trading days with a tick file (market_data/ticks/<SYMBOL>/<day>.csv)."""
     try:
-        return data_service.tick_coverage(symbol)
+        return data_service.tick_coverage(symbol, session=session)
     except KeyError as e:
         raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get("/api/replay_stream")
@@ -453,6 +459,7 @@ def api_replay_stream(
     end: int | None = Query(None, description="Inclusive end, chart-time ms"),
     max_items: int = Query(150000),
     compact: int = Query(1),
+    session: str | None = Query(None),
 ):
     """Tick replay driver: ticks where a tick file exists, 1-min bars
     elsewhere (tick-replay-spec §4). Columnar JSON, returned through
@@ -460,9 +467,12 @@ def api_replay_stream(
     is far too slow for 10^5-item arrays."""
     from fastapi.responses import JSONResponse
     try:
-        data = data_service.replay_stream(symbol, start, end, max_items, bool(compact))
+        data = data_service.replay_stream(symbol, start, end, max_items, bool(compact),
+                                          session=session)
     except KeyError as e:
         raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return JSONResponse(data)
 
 
