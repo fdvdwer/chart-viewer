@@ -46,6 +46,7 @@ const Replay = {
 
   intervalHandle: null,
   speed: 3,
+  realTime: false,   // 實際時間 speed option (see rep-speed handler)
 
   // User's own PACING intent, in ms — set only when they manually pick a
   // sub-tick from the dropdown (see the change handler). Auto-align
@@ -234,6 +235,9 @@ function parseTfMs(tf) {
 }
 
 function tickIntervalMs() {
+  // 實際時間 on bar sub-TFs: one paced step per its real duration
+  // (tick mode handles it via speed = 1 on the sim clock).
+  if (Replay.realTime) return Math.max(20, _referenceSubTfMs());
   return Math.max(20, Math.floor(1000 / Replay.speed));
 }
 
@@ -714,7 +718,12 @@ function _autoPickSubTf(displayTf) {
   if (_isSecondsTf(displayTf)) return displayTf;   // see syncSubTfOptions
   const dispMs = parseTfMs(displayTf);
   const paneMs = _finestPaneMs();
-  const targetMs = paneMs != null ? Math.min(paneMs, dispMs) : dispMs;
+  let targetMs = paneMs != null ? Math.min(paneMs, dispMs) : dispMs;
+  // A picked pace FINER than that (e.g. 1 on a 5m chart, no panes) must
+  // also refine the precision — pace can only batch ticks, never split
+  // them, so precision 5 + pace 1 stepped whole 5m bars.
+  const pace = Replay._paceTfMs;
+  if (Number.isFinite(pace) && pace > 0 && pace < targetMs) targetMs = pace;
   let best = null;
   for (const tf of ALL_SUB_TFS) {
     const ms = parseTfMs(tf);
@@ -1993,46 +2002,106 @@ function _tickClockFrame() {
 // MultiCharts-style "time left in this bar" tag under the last-price label
 // on the price axis. Market "now" = the play clock while playing, else the
 // last played print (or the cursor when no print of this bar is played).
-let _cdEl = null, _cdTimer = null;
-function _fmtCountdown(ms) {
-  const s = Math.max(0, Math.floor(ms / 1000));
+let _cdTimer = null;
+function _fmtCountdown(ms, cs) {
+  // cs = show hundredths (逐筆): "mm:ss.cc" so single prints are easy to check.
+  ms = Math.max(0, ms);
+  const s = Math.floor(ms / 1000);
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
   const p2 = n => String(n).padStart(2, '0');
-  return h ? `${h}:${p2(m)}:${p2(ss)}` : `${p2(m)}:${p2(ss)}`;
+  const tail = cs ? '.' + p2(Math.floor((ms % 1000) / 10)) : '';
+  return (h ? `${h}:${p2(m)}:${p2(ss)}` : `${p2(m)}:${p2(ss)}`) + tail;
 }
-function _updateBarCountdown() {
-  const chart = Replay.chart;
-  const bar = Replay.active && _isTickMode() && Replay.displayBars[Replay.cursorBarIdx];
-  if (!bar || isPlaceholderBar(bar) || !chart || !Number.isFinite(Replay.displayTfMs)) {
-    if (_cdEl) _cdEl.style.display = 'none';
-    return;
+// One tag per chart host (main #chart + every multi-TF pane), keyed by the
+// host element. Each host tracks its own mouse Y: the crosshair's price
+// label is drawn on the canvas UNDER the HTML tag, so the tag steps aside
+// while the crosshair label would overlap it (last-price label may stay under).
+const _cdTags = new Map();   // host -> { el, mouseY }
+function _cdTagFor(host) {
+  let t = _cdTags.get(host);
+  if (t && t.el.isConnected) return t;
+  const el = document.createElement('div');
+  el.className = 'rep-bar-countdown';
+  if (host.id === 'chart') el.id = 'rep-bar-countdown';
+  el.style.cssText = 'position:absolute;z-index:5;pointer-events:none;color:#fff;'
+    + 'font:11px "Helvetica Neue",Arial,sans-serif;padding:1px 4px;border-radius:2px;white-space:nowrap;';
+  host.appendChild(el);
+  t = { el, mouseY: null };
+  if (!host._cdWired) {
+    host._cdWired = true;
+    host.addEventListener('mousemove', (e) => {
+      const tg = _cdTags.get(host);
+      if (tg) tg.mouseY = e.clientY - host.getBoundingClientRect().top;
+    });
+    host.addEventListener('mouseleave', () => { const tg = _cdTags.get(host); if (tg) tg.mouseY = null; });
   }
-  if (!_cdEl) {
-    const host = document.getElementById('chart');
-    if (!host) return;
-    _cdEl = document.createElement('div');
-    _cdEl.id = 'rep-bar-countdown';
-    _cdEl.style.cssText = 'position:absolute;z-index:5;pointer-events:none;color:#fff;'
-      + 'font:11px "Helvetica Neue",Arial,sans-serif;padding:1px 4px;border-radius:2px;white-space:nowrap;';
-    host.appendChild(_cdEl);
-  }
-  const last = Replay.subBars[Replay.cursorIdx - 1];
-  let now = last ? last.timestamp : Replay.cursorTimestamp;
-  if (Replay.playing && Number.isFinite(Replay._simNow)) now = Math.max(now, Replay._simNow);
-  const end = bar.timestamp + Replay.displayTfMs;
-  if (!Number.isFinite(now) || now < bar.timestamp) now = bar.timestamp;
+  _cdTags.set(host, t);
+  return t;
+}
+/** Place/refresh one host's tag for `bar` (tfMs long) at market time `now`;
+ *  returns false (caller hides) when it can't be shown. */
+function _drawCountdownTag(host, chart, bar, tfMs, now, cs) {
+  if (!host || !chart || !bar || isPlaceholderBar(bar) || !Number.isFinite(tfMs)) return false;
+  const end = bar.timestamp + tfMs;
+  if (!Number.isFinite(now) || now >= end) return false;     // bar already closed (pane not built live)
+  if (now < bar.timestamp) now = bar.timestamp;
   let y, ax;
   try {
     y = chart.convertToPixel({ value: bar.close }, { paneId: 'candle_pane' }).y;
     ax = chart.getSize('candle_pane', 'yAxis');
-  } catch (e) { return; }
-  if (!ax || !Number.isFinite(y) || y < 0 || y > ax.height) { _cdEl.style.display = 'none'; return; }
+  } catch (e) { return false; }
+  if (!ax || !Number.isFinite(y) || y < 0 || y > ax.height) return false;
+  const t = _cdTagFor(host);
   const st = chart.getStyles().candle.priceMark.last;
-  _cdEl.style.background = bar.close > bar.open ? st.upColor : bar.close < bar.open ? st.downColor : st.noChangeColor;
-  _cdEl.textContent = _fmtCountdown(end - now);
-  _cdEl.style.left = (ax.left + 1) + 'px';
-  _cdEl.style.top = (ax.top + y + 11) + 'px';
-  _cdEl.style.display = '';
+  t.el.style.background = bar.close > bar.open ? st.upColor : bar.close < bar.open ? st.downColor : st.noChangeColor;
+  t.el.textContent = _fmtCountdown(end - now, cs);
+  const top = ax.top + y + 11;
+  t.el.style.left = (ax.left + 1) + 'px';
+  t.el.style.top = top + 'px';
+  // Crosshair price label (~20px, centred on the mouse) over the tag → hide.
+  const hit = t.mouseY != null && t.mouseY > top - 12 && t.mouseY < top + 28;
+  t.el.style.display = hit ? 'none' : '';
+  return true;
+}
+function _updateBarCountdown() {
+  const shown = new Set();
+  if (Replay.active && Replay.chart) {
+    const tick = _isTickMode();
+    // Market "now": tick mode = play clock while playing, else the last
+    // played print; bar sub-TF = cursorTimestamp (start of the next
+    // unplayed sub-bar = how far the market has run).
+    let now;
+    if (tick) {
+      const last = Replay.subBars[Replay.cursorIdx - 1];
+      now = last ? last.timestamp : Replay.cursorTimestamp;
+      if (Replay.playing && Number.isFinite(Replay._simNow)) now = Math.max(now, Replay._simNow);
+    } else {
+      now = Replay.cursorTimestamp;
+    }
+    // Step granularity: a chart gets a countdown only when its bar is built
+    // from FINER updates (逐筆 → any minute TF; e.g. 1m steps → 5m chart).
+    const stepMs = tick ? 1000 : Replay.subTfMs;
+    const finer = tfMs => Number.isFinite(tfMs) && Number.isFinite(stepMs) && tfMs > stepMs;
+    const main = document.getElementById('chart');
+    if (main && finer(Replay.displayTfMs)
+        && _drawCountdownTag(main, Replay.chart, Replay.displayBars[Replay.cursorBarIdx], Replay.displayTfMs, now, tick)) {
+      shown.add(main);
+    }
+    const PM = window.PaneManager;
+    for (const p of (PM && PM.panes) || []) {
+      const bars = p._replayDisplayBars;
+      const host = p.containerId && document.getElementById(p.containerId);
+      const tfMs = parseTfMs(p.tf);
+      if (host && p.chart && bars && bars.length && finer(tfMs)
+          && _drawCountdownTag(host, p.chart, bars[bars.length - 1], tfMs, now, tick)) {
+        shown.add(host);
+      }
+    }
+  }
+  for (const [host, t] of _cdTags) {
+    if (!host.isConnected) { _cdTags.delete(host); continue; }
+    if (!shown.has(host)) t.el.style.display = 'none';
+  }
 }
 function _startBarCountdown() {
   if (_cdTimer) return;
@@ -2993,7 +3062,18 @@ function init(chart) {
   document.getElementById('rep-exit').addEventListener('click', exitReplay);
 
   document.getElementById('rep-speed').addEventListener('change', (e) => {
-    Replay.speed = parseFloat(e.target.value);
+    // 實際時間 = 1:1 with the market clock. With tick data it plays 逐筆 at
+    // 1x (every print at its own time, gaps/breaks still skipped); without,
+    // each bar sub-step takes its real duration (1m step = 1 real minute).
+    Replay.realTime = e.target.value === 'rt';
+    Replay.speed = Replay.realTime ? 1 : parseFloat(e.target.value);
+    const sub = document.getElementById('rep-subtf');
+    if (Replay.realTime && Replay.active && !_isTickMode() && _hasTickData()
+        && sub && [...sub.options].some(o => o.value === 'tick' && !o.disabled)) {
+      sub.value = 'tick';
+      sub.dispatchEvent(new Event('change'));   // its handler pauses; replay resumes on play
+      return;
+    }
     if (Replay.playing) { pause(); play(); }
   });
 
