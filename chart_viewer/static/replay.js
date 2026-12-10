@@ -1451,7 +1451,11 @@ function _afterAdvance(_visBefore, added, batched, lastTs) {
     const _visAfter = Replay.chart.getVisibleRange();
     const FOLLOW_OFFSET = 5;
     const keepOffset = _visBefore.to - Replay.cursorBarIdx;
-    if (keepOffset < FOLLOW_OFFSET) {
+    // Follow only while the cursor is ON screen near the right edge and the
+    // user isn't mid-drag. If they've panned back into history (cursor off
+    // the right edge) leave the view alone — snapping back every tick is
+    // what used to fight a drag during play.
+    if (!_userDragging && keepOffset >= -2 && keepOffset < FOLLOW_OFFSET) {
       // Cursor near (or past) the right edge — scroll to keep it visible.
       _setViewRightAt(Replay.chart, Replay.cursorBarIdx + FOLLOW_OFFSET);
     } else if (_visAfter && _visAfter.from !== _visBefore.from) {
@@ -2149,18 +2153,25 @@ function _startBarCountdown() {
   _cdTimer = setInterval(_updateBarCountdown, 100);
 }
 
-// Lock / unlock chart horizontal pan for the duration of playback.
-// Per user request: any horizontal drag during play creates visible
-// jitter (ticks fight with user-driven view changes). Cleanest fix is
-// to disable pan while playing — user pauses (space) to scroll back
-// through history. Zoom (mouse wheel) is intentionally left enabled —
-// the user can still adjust bar density during playback.
+// Dragging during play is allowed: the per-tick redraw is in place (no
+// view reset) and _afterAdvance only follows the cursor while it is on
+// screen near the right edge and no drag is in progress. To get back to
+// live following, drag/scroll the cursor back into view (or 最新K棒).
+let _userDragging = false;
+function _wireDragTracking() {
+  const host = document.getElementById('chart');
+  if (!host || host._replayDragWired) return;
+  host._replayDragWired = true;
+  host.addEventListener('mousedown', (e) => { if (e.button === 0) _userDragging = true; });
+  window.addEventListener('mouseup', () => { _userDragging = false; });
+  host.addEventListener('touchstart', () => { _userDragging = true; }, { passive: true });
+  window.addEventListener('touchend', () => { _userDragging = false; });
+}
 function _setChartInteractionLocked(locked) {
+  // Kept as a hook (play/pause call it) — pan is no longer locked.
+  _wireDragTracking();
   const chart = Replay.chart;
-  if (!chart) return;
-  try {
-    if (typeof chart.setScrollEnabled === 'function') chart.setScrollEnabled(!locked);
-  } catch (e) { /* ignore */ }
+  try { if (chart && typeof chart.setScrollEnabled === 'function') chart.setScrollEnabled(true); } catch (e) { /* ignore */ }
 }
 
 // ---- Play / pause ----
