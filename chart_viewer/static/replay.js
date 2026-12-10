@@ -1172,12 +1172,52 @@ function _computePlaceholderRange(fromIdx) {
   Replay.placeholderLow  = Number.isFinite(lo) ? lo : fill;
 }
 
+// The noChange wick colour is transparent during replay (placeholders, see above), which would also hide
+// the wicks of REAL doji bars (open === close, high > low).  This indicator paints just those wicks back,
+// leaving placeholders (bar._placeholder) alone.  Added with the hide, removed with the restore.
+const DOJI_WICK_NAME = 'REPLAY_DOJI_WICK';
+let _dojiWickRegistered = false;
+function _registerDojiWick() {
+  if (_dojiWickRegistered || typeof klinecharts === 'undefined') return;
+  _dojiWickRegistered = true;
+  try {
+    klinecharts.registerIndicator({
+      name: DOJI_WICK_NAME,
+      shortName: '',
+      series: 'price',
+      figures: [],
+      calc: (dataList) => new Array(dataList.length).fill(null),
+      createTooltipDataSource: () => ({ name: '', calcParamsText: '', values: [] }),
+      draw: ({ ctx, kLineDataList, visibleRange, xAxis, yAxis }) => {
+        const from = Math.max(0, visibleRange.from - 1);
+        const to = Math.min(kLineDataList.length - 1, visibleRange.to + 1);
+        ctx.save();
+        ctx.strokeStyle = '#888888';
+        ctx.lineWidth = 1;
+        for (let i = from; i <= to; i++) {
+          const b = kLineDataList[i];
+          if (!b || b._placeholder || !(b.high > b.low) || b.open !== b.close) continue;
+          const x = Math.round(xAxis.convertToPixel(i)) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(x, yAxis.convertToPixel(b.high));
+          ctx.lineTo(x, yAxis.convertToPixel(b.low));
+          ctx.stroke();
+        }
+        ctx.restore();
+        return false;
+      },
+    });
+  } catch (e) { /* ignore */ }
+}
+
 let _candleStylesSaved = false;
 function _hidePlaceholderWicks() {
   // Idempotent — only run once per replay session. Saved style snapshot
   // is restored on _doExitReplay via _showPlaceholderWicks.
   if (_candleStylesSaved || !Replay.chart || !Replay.chart.setStyles) return;
   _candleStylesSaved = true;
+  _registerDojiWick();
+  try { Replay.chart.createIndicator({ name: DOJI_WICK_NAME }, true, { id: 'candle_pane' }); } catch (e) { /* ignore */ }
   try {
     Replay.chart.setStyles({
       candle: {
@@ -1192,6 +1232,7 @@ function _hidePlaceholderWicks() {
 function _showPlaceholderWicks() {
   if (!_candleStylesSaved || !Replay.chart || !Replay.chart.setStyles) return;
   _candleStylesSaved = false;
+  try { Replay.chart.removeIndicator('candle_pane', DOJI_WICK_NAME); } catch (e) { /* ignore */ }
   try {
     // KLineChart 9.x defaults for noChange*: gray '#888'. Restoring that
     // mirrors what the chart looked like before replay started. (The
