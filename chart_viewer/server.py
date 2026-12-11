@@ -457,6 +457,44 @@ def api_tick_coverage(symbol: str | None = Query(None), session: str | None = Qu
         raise HTTPException(400, str(e))
 
 
+@app.post("/api/tick_bar_stats")
+async def api_tick_bar_stats(request: Request):
+    """Intrabar resistance stats per display bar from the tick files.
+    Body: {symbol, session, bars: [bar-start chart ms...], tf_ms, asof?, th?}.
+    `asof` (chart ms, exclusive) limits prints to those already played in
+    replay so the forming bar never sees the future."""
+    try:
+        body = await request.json()
+        bars = [int(x) for x in (body.get("bars") or [])][:5000]
+        tf_ms = int(body.get("tf_ms") or 60000)
+        asof = body.get("asof")
+        th = float(body.get("th") or 10)
+        return data_service.tick_bar_stats(
+            body.get("symbol"), bars, tf_ms, session=body.get("session") or None,
+            asof_ms=int(asof) if asof is not None else None, th=th)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/tick_prints")
+def api_tick_prints(
+    start: int = Query(..., description="Inclusive start, chart-time ms"),
+    end: int = Query(..., description="Exclusive end, chart-time ms (replay: the play clock)"),
+    symbol: str | None = Query(None),
+    session: str | None = Query(None),
+    max_items: int = Query(50000, ge=1, le=500000),
+):
+    """Every print of one bar window, for the Tick Path panel."""
+    try:
+        return data_service.tick_prints(symbol, start, end, session=session, max_items=max_items)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.get("/api/replay_stream")
 def api_replay_stream(
     symbol: str | None = Query(None),

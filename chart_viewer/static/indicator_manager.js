@@ -388,6 +388,8 @@
     if (window.MAIndicator)               registerType(window.MAIndicator);
     if (window.KeltnerIndicator)          registerType(window.KeltnerIndicator);
     if (window.BollingerIndicator)        registerType(window.BollingerIndicator);
+    if (window.TickResistanceIndicator)   registerType(window.TickResistanceIndicator);
+    if (window.TickPathIndicator)         registerType(window.TickPathIndicator);
 
     // Restore active list from config.
     await _loadFromConfig();

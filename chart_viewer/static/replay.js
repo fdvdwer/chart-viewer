@@ -47,6 +47,7 @@ const Replay = {
   intervalHandle: null,
   speed: 3,
   realTime: false,   // 實際時間 speed option (see rep-speed handler)
+  pickTs: null,      // where the user started this replay (選擇K線 / 日期 / restore)
 
   // User's own PACING intent, in ms — set only when they manually pick a
   // sub-tick from the dropdown (see the change handler). Auto-align
@@ -665,6 +666,7 @@ async function enterReplay(opts = {}) {
     // Set the cursor to the saved timestamp — same path as step-back's
     // rewind-past-pick flow, which handles both exact-bar and mid-bar cases.
     await setCursorAtTimestamp(restoreCursor.cursorTimestamp);
+    Replay.pickTs = Replay.cursorTimestamp;   // replay start point (Tick Path 連續 mode)
   } else if (status) {
     status.textContent = (window.I18n && window.I18n.t)
       ? window.I18n.t('replay.statusPickFirst')
@@ -2721,6 +2723,7 @@ function _commitPick(dataIndex) {
     safeIdx = Math.min(safeIdx, Replay.cursorBarIdx);
   }
   setCursorAtBarIdx(safeIdx);
+  Replay.pickTs = Replay.cursorTimestamp;   // replay start point (Tick Path 連續 mode)
 }
 
 // Fetch a bar window from the server for the current symbol at a given TF.
@@ -2742,6 +2745,7 @@ function _randomWithinLoaded() {
   const lo = Math.max(1, Math.floor(n * 0.15));
   const hi = Math.max(lo + 1, Math.floor(n * 0.85));
   setCursorAtBarIdx(lo + Math.floor(Math.random() * (hi - lo + 1)));
+  Replay.pickTs = Replay.cursorTimestamp;   // replay start point (Tick Path 連續 mode)
 }
 
 // Above this many bars AFTER the cursor, a jump is treated as "deep history" and
@@ -2846,6 +2850,7 @@ async function pickRandomStart() {
     const idx = await _loadHistoryWindowAround(ts);
     if (idx < 0) { _randomWithinLoaded(); return; }
     await setCursorAtBarIdx(idx);
+    Replay.pickTs = Replay.cursorTimestamp;   // replay start point (Tick Path 連續 mode)
   } catch (e) {
     console.error('[replay] random-over-history failed', e);
     _randomWithinLoaded();
@@ -3029,6 +3034,7 @@ async function _dpConfirm() {
   const clamped = Math.max(DP.minMs, Math.min(DP.maxMs, chosen));
   closeDateDialog();
   await setCursorAtTimestamp(clamped);
+  Replay.pickTs = Replay.cursorTimestamp;   // replay start point (Tick Path 連續 mode)
 }
 // "最早可用日期" — jump replay to the very first available bar.
 async function jumpToFirstAvailable() {
@@ -3039,6 +3045,7 @@ async function jumpToFirstAvailable() {
     const minMs = range && range.start ? Date.parse(range.start) : null;
     if (minMs == null) { _randomWithinLoaded(); return; }
     await setCursorAtTimestamp(minMs);
+    Replay.pickTs = Replay.cursorTimestamp;   // replay start point (Tick Path 連續 mode)
   } catch (e) { console.error('[replay] first-available failed', e); }
 }
 
@@ -3290,6 +3297,7 @@ Replay.enterReplayRestore = async function (saved) {
   document.getElementById('btn-replay').classList.add('active');
   if (saved && saved.cursorTimestamp) {
     await setCursorAtTimestamp(saved.cursorTimestamp);
+    Replay.pickTs = Replay.cursorTimestamp;   // replay start point (Tick Path 連續 mode)
   }
   updateStatus();
 };

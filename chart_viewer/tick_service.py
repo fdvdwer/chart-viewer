@@ -64,13 +64,13 @@ def load_day(data_dir: str, symbol: str, day: date) -> pd.DataFrame:
     try:
         st = os.stat(path)
     except OSError:
-        return pd.DataFrame(columns=["price", "volume"])
+        return pd.DataFrame(columns=["price", "volume", "side"])
     key = (path, st.st_mtime, st.st_size)
     with _lock:
         if key in _day_cache:
             _day_cache.move_to_end(key)
             return _day_cache[key]
-    raw = pd.read_csv(path, usecols=["ts", "price", "volume"])
+    raw = pd.read_csv(path)
     wall = pd.to_datetime(raw["ts"], format="%Y-%m-%d %H:%M:%S.%f") + pd.Timedelta(seconds=60)
     # Same localize rule as data_service._parse_csv_to_df ('infer' resolves the
     # repeated hour on the US fall-back night from the monotonic sequence).
@@ -79,8 +79,12 @@ def load_day(data_dir: str, symbol: str, day: date) -> pd.DataFrame:
     except Exception:
         loc = wall.dt.tz_localize(ET_TZ, ambiguous="NaT", nonexistent="shift_forward")
     idx = loc.dt.tz_convert("UTC")
+    # side: 1 = 外盤 (buy aggressor), 2 = 內盤 (sell aggressor), 0 = unknown
+    side = (raw["tick_type"].fillna(0).astype(np.int8).values if "tick_type" in raw.columns
+            else np.zeros(len(raw), dtype=np.int8))
     df = pd.DataFrame({"price": raw["price"].astype(float).values,
-                       "volume": raw["volume"].astype(np.int64).values},
+                       "volume": raw["volume"].astype(np.int64).values,
+                       "side": side},
                       index=pd.DatetimeIndex(idx))
     df = df[df.index.notna()]
     # Stable sort keeps same-timestamp ticks in file (= exchange) order.
@@ -140,4 +144,108 @@ def seconds_bars(data_dir: str, symbol: str, day: date, secs: int) -> pd.DataFra
     out["volume"] = t["volume"].resample(rule, label="left", closed="left").sum()
     out = out.dropna(subset=["open"])
     out["volume"] = out["volume"].astype(np.int64)
+    return out
+
+
+# ---- Per-bar intrabar resistance (Tick Resistance indicator) ---------------
+# For every display bar, from the prints inside it (in order):
+#   push_up = high - open,  ret_up = high - lowest print AFTER the high
+#   pos_res (正阻力) = ret_up / push_up   (None when push_up < th: no real attempt)
+#   push_dn = open - low,   ret_dn = highest print AFTER the low - low
+#   neg_res (反阻力) = ret_dn / push_dn
+#   up leg = lowest print before the high → the high (size, seconds, 外/內 volume)
+#   dn leg = highest print before the low → the low
+#   legs = zigzag swings of >= th points (bid/ask bounce filtered) = how much
+#          the bar went back and forth.
+def _zigzag_legs(p: np.ndarray, th: float) -> int:
+    n = len(p)
+    if n < 2:
+        return 0
+    legs, d, ext = 0, 0, p[0]
+    for x in p[1:]:
+        if d == 0:
+            if x - p[0] >= th: d, ext, legs = 1, x, 1
+            elif p[0] - x >= th: d, ext, legs = -1, x, 1
+        elif d == 1:
+            if x >= ext: ext = x
+            elif ext - x >= th: d, ext, legs = -1, x, legs + 1
+        else:
+            if x <= ext: ext = x
+            elif x - ext >= th: d, ext, legs = 1, x, legs + 1
+    return legs
+
+
+def _bar_stats(ts: np.ndarray, p: np.ndarray, v: np.ndarray, side: np.ndarray, th: float) -> dict:
+    o, c = float(p[0]), float(p[-1])
+    iH, iL = int(np.argmax(p)), int(np.argmin(p))
+    h, l = float(p[iH]), float(p[iL])
+
+    def leg(i0: int, i1: int) -> dict:
+        sl = slice(i0 + 1, i1 + 1)
+        vv, ss = v[sl], side[sl]
+        return {"size": abs(float(p[i1] - p[i0])),
+                "secs": max(0.0, float(ts[i1] - ts[i0]) / 1000.0),
+                "buy": int(vv[ss == 1].sum()), "sell": int(vv[ss == 2].sum())}
+
+    push_up, push_dn = h - o, o - l
+    ret_up = h - float(p[iH:].min())
+    ret_dn = float(p[iL:].max()) - l
+    up_leg = leg(int(np.argmin(p[:iH + 1])), iH)
+    dn_leg = leg(int(np.argmax(p[:iL + 1])), iL)
+    return {
+        "o": o, "h": h, "l": l, "c": c, "n": int(len(p)),
+        "vol": int(v.sum()), "buy": int(v[side == 1].sum()), "sell": int(v[side == 2].sum()),
+        "push_up": push_up, "ret_up": ret_up,
+        "pos_res": (ret_up / push_up) if push_up >= th else None,
+        "push_dn": push_dn, "ret_dn": ret_dn,
+        "neg_res": (ret_dn / push_dn) if push_dn >= th else None,
+        "up_leg": up_leg, "dn_leg": dn_leg,
+        "legs": _zigzag_legs(p, th),
+    }
+
+
+def ticks_between(data_dir: str, symbol: str, t0: int, t1: int):
+    """Prints with chart time in [t0, t1) ms, in exchange order, as numpy
+    arrays (ms, price, volume, side)."""
+    empty = (np.zeros(0, np.int64), np.zeros(0, float), np.zeros(0, np.int64), np.zeros(0, np.int8))
+    if not data_dir or t1 <= t0:
+        return empty
+    days = [d for d, a, b in coverage(data_dir, symbol) if b >= t0 and a < t1]
+    frames = [f for f in (load_day(data_dir, symbol, d) for d in days) if not f.empty]
+    if not frames:
+        return empty
+    t = pd.concat(frames) if len(frames) > 1 else frames[0]
+    tms = (t.index.asi8 // 10**6).astype(np.int64)
+    m = (tms >= t0) & (tms < t1)
+    sd = (t["side"].to_numpy(dtype=np.int8)[m] if "side" in t.columns
+          else np.zeros(int(m.sum()), dtype=np.int8))
+    return (tms[m], t["price"].to_numpy(dtype=float)[m],
+            t["volume"].to_numpy(dtype=np.int64)[m], sd)
+
+
+def bar_stats(data_dir: str, symbol: str, bar_ts: list[int], tf_ms: int,
+              asof_ms: int | None = None, th: float = 10.0) -> list[dict | None]:
+    """Stats per bar (bar_ts = sorted chart-time ms of bar starts, each bar
+    spans [ts, min(ts + tf_ms, next ts))). Only prints with chart time <
+    asof_ms count (replay: no lookahead into the forming bar). None for a bar
+    with no prints."""
+    if not data_dir or not bar_ts:
+        return []
+    bts = np.asarray(bar_ts, dtype=np.int64)
+    t0 = int(bts[0])
+    t1 = int(bts[-1]) + int(tf_ms)
+    if asof_ms is not None:
+        t1 = min(t1, int(asof_ms))
+    out: list[dict | None] = [None] * len(bts)
+    tms, px, vol, sd = ticks_between(data_dir, symbol, t0, t1)
+    if not len(tms):
+        return out
+    nxt = np.r_[bts[1:], np.iinfo(np.int64).max]
+    ends = np.minimum(bts + int(tf_ms), nxt)
+    lo = np.searchsorted(tms, bts, side="left")
+    hi = np.searchsorted(tms, ends, side="left")
+    for k in range(len(bts)):
+        a, b = int(lo[k]), int(hi[k])
+        if b > a:
+            out[k] = _bar_stats(tms[a:b], px[a:b], vol[a:b], sd[a:b], th)
     return out

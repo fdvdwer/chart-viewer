@@ -634,6 +634,28 @@ def tick_coverage(symbol: str | None = None, session: str | None = None) -> list
             for d, a, b in tick_service.coverage(_data_dir, sym)]
 
 
+def tick_bar_stats(symbol: str | None, bar_ts: list[int], tf_ms: int,
+                   session: str | None = None, asof_ms: int | None = None,
+                   th: float = 10.0) -> list:
+    """Intrabar resistance stats per display bar (Tick Resistance indicator)."""
+    import tick_service
+    sym = _resolve_symbol(symbol, session)
+    return tick_service.bar_stats(_data_dir, sym, bar_ts, tf_ms, asof_ms, th)
+
+
+def tick_prints(symbol: str | None, start_ms: int, end_ms: int, session: str | None = None,
+                max_items: int = 50000) -> dict:
+    """Raw prints of one bar window [start, end) for the Tick Path panel."""
+    import tick_service
+    sym = _resolve_symbol(symbol, session)
+    t, p, v, s = tick_service.ticks_between(_data_dir, sym, int(start_ms), int(end_ms))
+    truncated = len(t) > max_items
+    if truncated:
+        t, p, v, s = t[:max_items], p[:max_items], v[:max_items], s[:max_items]
+    return {"t": t.tolist(), "p": p.tolist(), "v": v.tolist(), "s": s.tolist(),
+            "truncated": bool(truncated)}
+
+
 def prewarm_tick_coverage(sessions=('', '08:45-13:45', '15:00-05:00')) -> None:
     """Fill tick_service's per-file span cache for every symbol that has tick
     files (full + the built-in sessions). Run in a background thread at start."""
