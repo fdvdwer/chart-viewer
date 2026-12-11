@@ -390,6 +390,10 @@
     if (window.BollingerIndicator)        registerType(window.BollingerIndicator);
     if (window.TickResistanceIndicator)   registerType(window.TickResistanceIndicator);
     if (window.TickPathIndicator)         registerType(window.TickPathIndicator);
+    if (window.BreakoutSlopeIndicator)    registerType(window.BreakoutSlopeIndicator);
+    if (window.RSIIndicator)              registerType(window.RSIIndicator);
+    if (window.KDIndicator)               registerType(window.KDIndicator);
+    if (window.CCIIndicator)              registerType(window.CCIIndicator);
 
     // Restore active list from config.
     await _loadFromConfig();
